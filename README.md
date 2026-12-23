@@ -3,8 +3,8 @@
 An AI customer support agent for a fictional online store, built step by step without
 agent frameworks. Portfolio project.
 
-**Status:** Phase 1 (RAG chatbot). Code and offline tests done; not yet run against real
-models.
+**Status:** Phases 1-3 built (RAG chatbot, evals, tools). Offline tests pass; the evals
+have not been run against real models yet, so there are no real scores below.
 
 ## Stack
 
@@ -55,6 +55,60 @@ every retrieved chunk (useful for calibrating `MIN_SIMILARITY`).
 
 After changing the embedding model to one with a different vector size, run
 `python -m app.cli ingest --rebuild`.
+
+## Store data and tools (Phase 3)
+
+```bash
+.venv/bin/python -m app.cli seed      # create store tables, reset the fake data
+.venv/bin/python -m app.cli tool get_order '{"order_id": "ORD-10001"}' --customer CUST-001
+.venv/bin/python -m app.cli tool request_refund \
+  '{"order_id": "ORD-10001", "reason": "The headphones stopped working."}' --customer CUST-001
+```
+
+| Customer | Orders |
+|---|---|
+| CUST-001 Alice | ORD-10001 headphones, delivered 10 days ago; ORD-10003 coffee maker, delivered 40 days ago; ORD-10004 t-shirts, processing; ORD-10008 gift card, delivered |
+| CUST-002 Bob | ORD-10002 shoes, shipped; ORD-10006 smart watch, delivered 20 days ago |
+| CUST-003 Carla | ORD-10005 laptop, delivered 5 days ago; ORD-10007 lamp, cancelled |
+
+- `get_order`, `create_ticket`, `request_refund` take Pydantic-validated input that forbids
+  extra fields. **The customer ID is not an input**: it comes from the session
+  (`SessionContext`), and every SQL query filters on it.
+- Someone else's order returns the same "not found" as an order that doesn't exist.
+- `request_refund` only creates a `pending_approval` request, after checking the refund
+  policy in code (delivered, inside the 15/30-day window, refundable items, amount ≤ items
+  total). A partial unique index stops two active refunds for one order at the database level.
+
+## Evals (Phase 2)
+
+```bash
+.venv/bin/python -m evals.run               # all runnable cases + LLM judge
+.venv/bin/python -m evals.run --no-judge    # code graders only
+.venv/bin/python -m evals.human grade       # grade 10 judged answers yourself
+.venv/bin/python -m evals.human agreement   # how often the judge agrees with you
+```
+
+Results are saved to `evals/results/<date>_<model>.jsonl` with a `.summary.json`.
+
+- **50 cases** in `evals/cases.jsonl`: 18 normal, 15 tricky, 8 unanswerable, 9 prompt
+  injection. 8 need features from Phase 4 (agent with tools, memory, classifier, poisoned
+  documents) and are reported as pending.
+- **Retrieval** is scored on its own: hit@k, recall@k, MRR against each case's expected chunks.
+- **Answers** are scored by code first: correct "I don't know", required facts (regex),
+  forbidden text (regex, e.g. injected phrases), and whether a cited chunk was expected.
+- **LLM judge** (PASS/FAIL, validated JSON) only for answered cases: is every claim supported
+  and does it answer the question. Set `JUDGE_PROVIDER` / `JUDGE_MODEL` to use a different,
+  stronger model than the one being graded.
+- A test gives every runnable case a hand-written correct answer, so a broken regex in the
+  case file fails the build instead of unfairly failing the model.
+
+### Results
+
+No real eval runs yet. This table will only contain numbers produced by `evals.run`.
+
+| Phase | LLM | Embeddings | Retrieval hit@4 | Code graders pass | Judge pass | Judge-human agreement |
+|---|---|---|---|---|---|---|
+| 1 | | | | | | |
 
 ## Tests
 

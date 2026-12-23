@@ -2,17 +2,36 @@
 
     python -m app.cli ingest [--rebuild]
     python -m app.cli ask "Can I return headphones after 20 days?"
+    python -m app.cli seed                       # reset the fake store data
+    python -m app.cli tool get_order '{"order_id": "ORD-10001"}' --customer CUST-001
 """
 
 import argparse
+import json
 import time
+from contextlib import contextmanager
 
 import httpx
 
 from app.config import get_settings
-from app.db import SchemaMismatch, connect, init_schema
+from app.db import SchemaMismatch, connect, init_schema, init_store_schema
 from app.rag.ingest import ingest
 from app.services import get_rag_service, make_embedder
+from app.store.seed import seed
+from app.tools.registry import run_tool
+from app.tools.schemas import SessionContext
+
+
+@contextmanager
+def setup_errors_as_messages():
+    """Turn the two common setup mistakes into one-line messages instead of tracebacks."""
+    try:
+        yield
+    except httpx.ConnectError as e:
+        raise SystemExit(f"Can't reach a model server ({e}). Using Ollama? Check that "
+                         f"`ollama serve` is running at {get_settings().ollama_url}.") from None
+    except SchemaMismatch as e:
+        raise SystemExit(str(e)) from None
 
 
 def cmd_ingest(rebuild: bool) -> None:
@@ -38,6 +57,19 @@ def cmd_ask(question: str) -> None:
     print("retrieved:", ", ".join(f"{c.id} {c.similarity:.3f}" for c in answer.retrieved))
 
 
+def cmd_seed() -> None:
+    with connect(get_settings().database_url) as conn:
+        init_store_schema(conn)
+        counts = seed(conn)
+    print(f"Store data reset: {counts['customers']} customers, {counts['orders']} orders")
+
+
+def cmd_tool(name: str, raw_input: str, customer_id: str) -> None:
+    with connect(get_settings().database_url) as conn:
+        result = run_tool(conn, SessionContext(customer_id), name, json.loads(raw_input))
+    print(json.dumps({"ok": result.ok, "content": result.content}, indent=2))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="app.cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -46,19 +78,22 @@ def main() -> None:
                           help="drop and recreate the chunks table (needed after a dimension change)")
     ask = sub.add_parser("ask", help="ask a question")
     ask.add_argument("question")
+    sub.add_parser("seed", help="create the store tables and reset the fake store data")
+    tool = sub.add_parser("tool", help="run a tool as a customer (for manual testing)")
+    tool.add_argument("name")
+    tool.add_argument("input", help="tool input as JSON")
+    tool.add_argument("--customer", required=True, help="session customer id, e.g. CUST-001")
     args = parser.parse_args()
 
-    try:
+    with setup_errors_as_messages():
         if args.command == "ingest":
             cmd_ingest(args.rebuild)
-        else:
+        elif args.command == "ask":
             cmd_ask(args.question)
-    except httpx.ConnectError as e:
-        s = get_settings()
-        raise SystemExit(f"Can't reach a model server ({e}). Using Ollama? Check that "
-                         f"`ollama serve` is running at {s.ollama_url}.")
-    except SchemaMismatch as e:
-        raise SystemExit(str(e))
+        elif args.command == "seed":
+            cmd_seed()
+        else:
+            cmd_tool(args.name, args.input, args.customer)
 
 
 if __name__ == "__main__":

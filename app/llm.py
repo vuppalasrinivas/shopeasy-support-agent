@@ -1,5 +1,8 @@
 """LLM backends behind one small interface: complete(system, user) -> LLMResult.
 
+Pass `schema` (a JSON Schema) to constrain the reply to JSON. Callers still validate it
+with Pydantic: a schema shapes output, it does not replace validation.
+
 Every LLM call goes through here, so Phase 5 can add logging (latency, tokens, cost)
 in one place.
 """
@@ -26,7 +29,7 @@ class LLMResult:
 class LLM(Protocol):
     model: str
 
-    def complete(self, system: str, user: str) -> LLMResult: ...
+    def complete(self, system: str, user: str, schema: dict | None = None) -> LLMResult: ...
 
 
 class AnthropicLLM:
@@ -36,13 +39,16 @@ class AnthropicLLM:
         # api_key=None makes the SDK fall back to its own credential lookup.
         self.client = client or anthropic.Anthropic(api_key=settings.anthropic_api_key)
 
-    def complete(self, system: str, user: str) -> LLMResult:
+    def complete(self, system: str, user: str, schema: dict | None = None) -> LLMResult:
+        output_config = {"effort": self.settings.anthropic_effort}
+        if schema:
+            output_config["format"] = {"type": "json_schema", "schema": schema}
         kwargs = dict(
             model=self.model,
             max_tokens=self.settings.anthropic_max_tokens,
             system=system,
             messages=[{"role": "user", "content": user}],
-            output_config={"effort": self.settings.anthropic_effort},
+            output_config=output_config,
         )
         if self.settings.use_refusal_fallback:
             # If a safety classifier declines, the API retries on a default fallback model.
@@ -64,7 +70,7 @@ class OllamaLLM:
         self.model = settings.ollama_model
         self.http = http or httpx.Client(base_url=settings.ollama_url, timeout=settings.ollama_timeout_s)
 
-    def complete(self, system: str, user: str) -> LLMResult:
+    def complete(self, system: str, user: str, schema: dict | None = None) -> LLMResult:
         body = {
             "model": self.model,
             "messages": [
@@ -76,6 +82,8 @@ class OllamaLLM:
         }
         if self.settings.ollama_think is not None:
             body["think"] = self.settings.ollama_think
+        if schema:
+            body["format"] = schema  # Ollama structured outputs
         response = self.http.post("/api/chat", json=body)
         response.raise_for_status()
         text = response.json()["message"]["content"]

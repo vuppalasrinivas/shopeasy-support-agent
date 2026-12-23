@@ -26,6 +26,14 @@ def make_llm(s: Settings) -> LLM:
     return OllamaLLM(s)
 
 
+def make_judge_llm(s: Settings) -> LLM:
+    provider = s.judge_provider or s.llm_provider
+    update = {"llm_provider": provider}
+    if s.judge_model:
+        update["anthropic_model" if provider == "anthropic" else "ollama_model"] = s.judge_model
+    return make_llm(s.model_copy(update=update))
+
+
 def make_rag_service(s: Settings) -> RagService:
     return RagService(s, make_embedder(s), make_llm(s), lambda: connect(s.database_url))
 

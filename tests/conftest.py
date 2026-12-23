@@ -52,8 +52,8 @@ class FakeLLM:
         self.result = result
         self.calls = []
 
-    def complete(self, system, user):
-        self.calls.append({"system": system, "user": user})
+    def complete(self, system, user, schema=None):
+        self.calls.append({"system": system, "user": user, "schema": schema})
         return self.result
 
 

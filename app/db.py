@@ -6,6 +6,7 @@ from pgvector.psycopg import register_vector
 from app.config import PROJECT_ROOT
 
 SCHEMA_PATH = PROJECT_ROOT / "db" / "schema.sql"
+STORE_SCHEMA_PATH = PROJECT_ROOT / "db" / "store_schema.sql"
 
 
 class SchemaMismatch(RuntimeError):
@@ -36,3 +37,7 @@ def init_schema(conn: psycopg.Connection, embedding_dim: int, rebuild: bool = Fa
             f"chunks.embedding has {existing_dim} dimensions but the embedding model "
             f"produces {embedding_dim}. Run: python -m app.cli ingest --rebuild"
         )
+
+
+def init_store_schema(conn: psycopg.Connection) -> None:
+    conn.execute(STORE_SCHEMA_PATH.read_text())

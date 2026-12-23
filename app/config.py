@@ -39,6 +39,11 @@ class Settings(BaseSettings):
     anthropic_max_tokens: int = 16000  # a ceiling, not a target; thinking counts toward it
     use_refusal_fallback: bool = True  # server-side fallback if a safety classifier declines
 
+    # --- Eval judge (Phase 2). Unset = same provider/model as the answering LLM. ---
+    # A judge from a different (stronger) model family is less biased toward its own answers.
+    judge_provider: Literal["ollama", "anthropic"] | None = None
+    judge_model: str | None = None
+
     # --- Voyage AI ---
     voyage_api_key: str | None = None
     voyage_url: str = "https://ai.mongodb.com/v1/embeddings"

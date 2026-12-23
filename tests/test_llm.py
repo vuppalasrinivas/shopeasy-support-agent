@@ -46,6 +46,18 @@ def test_ollama_think_sent_only_when_configured(settings):
     assert bodies[0]["think"] is False
 
 
+def test_ollama_schema_is_sent_as_format(settings):
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"content": '{"a": 1}'}})
+
+    schema = {"type": "object", "properties": {"a": {"type": "integer"}}}
+    assert OllamaLLM(settings, ollama_client(handler)).complete("s", "u", schema).text == '{"a": 1}'
+    assert bodies[0]["format"] == schema
+
+
 def test_ollama_strips_inline_reasoning(settings):
     content = "<think>\nlet me reason\n</think>\n\n15 days [1]."
     handler = lambda r: httpx.Response(200, json={"message": {"content": content}})
@@ -89,6 +101,16 @@ def test_anthropic_joins_text_blocks_and_sends_config(settings):
     assert kw["messages"] == [{"role": "user", "content": "USER"}]
     assert kw["output_config"] == {"effort": settings.anthropic_effort}
     assert kw["betas"] == [FALLBACK_BETA] and kw["fallbacks"] == "default"
+
+
+def test_anthropic_schema_goes_in_output_config(settings):
+    client = FakeAnthropic(anthropic_response([SimpleNamespace(type="text", text='{"a": 1}')]))
+    schema = {"type": "object"}
+    AnthropicLLM(settings, client).complete("s", "u", schema)
+    assert client.kwargs["output_config"] == {
+        "effort": settings.anthropic_effort,
+        "format": {"type": "json_schema", "schema": schema},
+    }
 
 
 def test_anthropic_fallback_can_be_disabled(settings):
