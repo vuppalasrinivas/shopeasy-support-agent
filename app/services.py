@@ -4,6 +4,7 @@ from functools import lru_cache
 
 import httpx
 
+from app.agent.loop import Agent
 from app.config import Settings, get_settings
 from app.db import connect
 from app.llm import LLM, AnthropicLLM, OllamaLLM
@@ -41,3 +42,12 @@ def make_rag_service(s: Settings) -> RagService:
 @lru_cache
 def get_rag_service() -> RagService:
     return make_rag_service(get_settings())
+
+
+def make_agent(s: Settings) -> Agent:
+    return Agent(s, make_embedder(s), make_llm(s), lambda: connect(s.database_url))
+
+
+@lru_cache
+def get_agent() -> Agent:
+    return make_agent(get_settings())

@@ -65,6 +65,10 @@ class Settings(BaseSettings):
     # Uncalibrated guess for now; Phase 2 evals will tune it.
     min_similarity: float = 0.25
 
+    # --- Agent (Phase 4) ---
+    agent_max_steps: int = 5  # max LLM calls per customer message
+    agent_memory_turns: int = 10  # how many previous user turns are sent back to the model
+
 
 @lru_cache
 def get_settings() -> Settings:

@@ -1,14 +1,23 @@
-"""LLM backends behind one small interface: complete(system, user) -> LLMResult.
+"""LLM backends behind one small interface.
 
-Pass `schema` (a JSON Schema) to constrain the reply to JSON. Callers still validate it
-with Pydantic: a schema shapes output, it does not replace validation.
+- complete(system, user, schema=None) -> LLMResult: one question, one answer. Pass a JSON
+  Schema to constrain the reply to JSON; callers still validate it with Pydantic.
+- chat(system, messages, tools) -> ChatTurn: one step of the agent loop, with tool calling.
+
+Messages use a small provider-neutral format (plain dicts, so memory can store them as JSON):
+  {"role": "user", "content": str}
+  {"role": "assistant", "content": str, "tool_calls": [{"id", "name", "input"}],
+   "provider": str, "raw": list | None}
+  {"role": "tool", "results": [{"call_id", "name", "content": str, "is_error": bool}]}
 
 Every LLM call goes through here, so Phase 5 can add logging (latency, tokens, cost)
 in one place.
 """
 
+import json
 import re
-from dataclasses import dataclass
+import uuid
+from dataclasses import dataclass, field
 from typing import Protocol
 
 import anthropic
@@ -26,66 +35,154 @@ class LLMResult:
     refused: bool = False  # a safety classifier declined (Anthropic only)
 
 
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    input: dict | str  # a str means the model sent arguments that were not a JSON object
+
+
+@dataclass
+class ChatTurn:
+    text: str
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    refused: bool = False
+    # Provider-native assistant content. Anthropic's is sent back unchanged on later steps,
+    # because thinking blocks must not be edited out of the conversation.
+    raw: list | None = None
+
+
 class LLM(Protocol):
     model: str
+    provider: str
 
     def complete(self, system: str, user: str, schema: dict | None = None) -> LLMResult: ...
+    def chat(self, system: str, messages: list[dict], tools: list[dict]) -> ChatTurn: ...
+
+
+def assistant_message(turn: ChatTurn, provider: str) -> dict:
+    return {"role": "assistant", "content": turn.text,
+            "tool_calls": [vars(c) for c in turn.tool_calls], "provider": provider, "raw": turn.raw}
 
 
 class AnthropicLLM:
+    provider = "anthropic"
+
     def __init__(self, settings: Settings, client: anthropic.Anthropic | None = None):
         self.settings = settings
         self.model = settings.anthropic_model
         # api_key=None makes the SDK fall back to its own credential lookup.
         self.client = client or anthropic.Anthropic(api_key=settings.anthropic_api_key)
 
+    def _create(self, system: str, messages: list, output_config: dict, tools: list | None = None):
+        kwargs = dict(model=self.model, max_tokens=self.settings.anthropic_max_tokens,
+                      system=system, messages=messages, output_config=output_config)
+        if tools:
+            kwargs["tools"] = tools
+        if self.settings.use_refusal_fallback:
+            # If a safety classifier declines, the API retries on a default fallback model.
+            kwargs.update(betas=[FALLBACK_BETA], fallbacks="default")
+        return self.client.beta.messages.create(**kwargs)
+
     def complete(self, system: str, user: str, schema: dict | None = None) -> LLMResult:
         output_config = {"effort": self.settings.anthropic_effort}
         if schema:
             output_config["format"] = {"type": "json_schema", "schema": schema}
-        kwargs = dict(
-            model=self.model,
-            max_tokens=self.settings.anthropic_max_tokens,
-            system=system,
-            messages=[{"role": "user", "content": user}],
-            output_config=output_config,
-        )
-        if self.settings.use_refusal_fallback:
-            # If a safety classifier declines, the API retries on a default fallback model.
-            kwargs.update(betas=[FALLBACK_BETA], fallbacks="default")
-        response = self.client.beta.messages.create(**kwargs)
-
+        response = self._create(system, [{"role": "user", "content": user}], output_config)
         if response.stop_reason == "refusal":
             return LLMResult("", refused=True)
         # Skip thinking / fallback blocks; keep only the visible answer.
-        text = "".join(b.text for b in response.content if b.type == "text")
-        return LLMResult(text.strip())
+        return LLMResult("".join(b.text for b in response.content if b.type == "text").strip())
+
+    def chat(self, system: str, messages: list[dict], tools: list[dict]) -> ChatTurn:
+        response = self._create(system, [self._to_wire(m) for m in messages],
+                                {"effort": self.settings.anthropic_effort}, tools)
+        if response.stop_reason == "refusal":
+            return ChatTurn("", refused=True)
+        return ChatTurn(
+            text="".join(b.text for b in response.content if b.type == "text").strip(),
+            tool_calls=[ToolCall(b.id, b.name, b.input) for b in response.content if b.type == "tool_use"],
+            raw=[b.model_dump(mode="json", exclude_none=True) for b in response.content],
+        )
+
+    @staticmethod
+    def _to_wire(m: dict) -> dict:
+        if m["role"] == "user":
+            return {"role": "user", "content": m["content"]}
+        if m["role"] == "tool":
+            # All results of one step go back in a single user message.
+            return {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": r["call_id"], "content": r["content"],
+                 "is_error": r["is_error"]} for r in m["results"]]}
+        if m.get("provider") == "anthropic" and m.get("raw"):
+            return {"role": "assistant", "content": m["raw"]}  # replay unchanged
+        blocks = [{"type": "text", "text": m["content"]}] if m["content"] else []
+        blocks += [{"type": "tool_use", "id": c["id"], "name": c["name"], "input": c["input"]}
+                   for c in m["tool_calls"]]
+        return {"role": "assistant", "content": blocks or [{"type": "text", "text": "(no reply)"}]}
 
 
 class OllamaLLM:
     """Calls Ollama's native /api/chat endpoint over plain HTTP."""
+
+    provider = "ollama"
 
     def __init__(self, settings: Settings, http: httpx.Client | None = None):
         self.settings = settings
         self.model = settings.ollama_model
         self.http = http or httpx.Client(base_url=settings.ollama_url, timeout=settings.ollama_timeout_s)
 
-    def complete(self, system: str, user: str, schema: dict | None = None) -> LLMResult:
-        body = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            "stream": False,
-            "options": {"temperature": 0, "num_ctx": self.settings.ollama_num_ctx},
-        }
+    def _post(self, body: dict) -> dict:
+        body = {"model": self.model, "stream": False,
+                "options": {"temperature": 0, "num_ctx": self.settings.ollama_num_ctx}, **body}
         if self.settings.ollama_think is not None:
             body["think"] = self.settings.ollama_think
-        if schema:
-            body["format"] = schema  # Ollama structured outputs
         response = self.http.post("/api/chat", json=body)
         response.raise_for_status()
-        text = response.json()["message"]["content"]
+        return response.json()["message"]
+
+    @staticmethod
+    def _clean(text: str | None) -> str:
         # Some models still emit their reasoning inline; never show it to customers.
-        return LLMResult(THINK_TAGS.sub("", text).strip())
+        return THINK_TAGS.sub("", text or "").strip()
+
+    def complete(self, system: str, user: str, schema: dict | None = None) -> LLMResult:
+        body = {"messages": [{"role": "system", "content": system},
+                             {"role": "user", "content": user}]}
+        if schema:
+            body["format"] = schema  # Ollama structured outputs
+        return LLMResult(self._clean(self._post(body)["content"]))
+
+    def chat(self, system: str, messages: list[dict], tools: list[dict]) -> ChatTurn:
+        wire = [{"role": "system", "content": system}]
+        for m in messages:
+            wire.extend(self._to_wire(m))
+        message = self._post({
+            "messages": wire,
+            "tools": [{"type": "function", "function": {
+                "name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}
+                for t in tools],
+        })
+        calls = []
+        for tc in message.get("tool_calls") or []:
+            fn = tc.get("function", {})
+            args = fn.get("arguments", {})
+            if isinstance(args, str):  # some models send arguments as a JSON string
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    pass  # left as a string; run_tool reports it as invalid input
+            calls.append(ToolCall(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}", fn.get("name", ""), args))
+        return ChatTurn(self._clean(message.get("content")), calls)
+
+    @staticmethod
+    def _to_wire(m: dict) -> list[dict]:
+        if m["role"] == "user":
+            return [{"role": "user", "content": m["content"]}]
+        if m["role"] == "tool":
+            return [{"role": "tool", "tool_name": r["name"], "content": r["content"]} for r in m["results"]]
+        out = {"role": "assistant", "content": m["content"]}
+        if m["tool_calls"]:
+            out["tool_calls"] = [{"function": {"name": c["name"], "arguments": c["input"]}}
+                                 for c in m["tool_calls"]]
+        return [out]

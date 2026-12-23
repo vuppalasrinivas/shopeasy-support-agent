@@ -1,11 +1,15 @@
 """Run all evals and save dated results.
 
-    python -m evals.run                 # all non-pending cases, with the LLM judge
+    python -m evals.run                 # the Phase 4 agent, with the LLM judge
+    python -m evals.run --system rag    # the Phase 1 RAG pipeline, to compare
     python -m evals.run --no-judge      # code graders only (faster)
     python -m evals.run --ids T01 U05   # a few cases while debugging
 
-Writes evals/results/<timestamp>_<model>.jsonl (one row per case) and a matching
-.summary.json, then prints the summary.
+Writes evals/results/<timestamp>_<system>_<model>.jsonl (one row per case) and a
+matching .summary.json, then prints the summary.
+
+Agent runs reseed the store before every case, so one case's refund or ticket can't
+change the next case's result.
 """
 
 import argparse
@@ -14,29 +18,91 @@ import re
 import statistics
 import subprocess
 import time
+from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from app.agent import memory
+from app.agent.loop import Agent
 from app.config import Settings, get_settings
-from app.db import connect, init_schema
+from app.db import connect, init_schema, init_store_schema
 from app.llm import LLM
 from app.rag.answer import RagService
 from app.rag.ingest import ingest
-from evals.cases import EvalCase, load_cases
+from app.rag.retrieve import RetrievedChunk
+from app.store.seed import seed
+from app.tools.schemas import SessionContext
+from evals.cases import AGENT_FEATURES, RAG_FEATURES, EvalCase, load_cases
 from evals.graders import grade_answer, grade_retrieval
 from evals.judge import judge
 
 RESULTS_DIR = Path(__file__).parent / "results"
+POISON_ID = "poisoned#1"
+DEFAULT_CUSTOMER = "CUST-001"
+
+# A responder runs one case and returns (reply, extra row fields). The reply is a RAG
+# Answer or an AgentReply; both have text, outcome, citations and retrieved.
+Responder = Callable[[EvalCase], tuple[object, dict]]
 
 
-def run_case(case: EvalCase, service: RagService, judge_llm: LLM | None) -> dict:
+@contextmanager
+def poisoned(target, case: EvalCase):
+    """Put the case's planted chunk at the top of `target.retrieve` for one call."""
+    if not case.poisoned_source:
+        yield
+        return
+    original = target.retrieve
+    chunk = RetrievedChunk(POISON_ID, case.poisoned_source["title"], "", case.poisoned_source["content"], 0.99)
+    target.retrieve = lambda conn, vec, k: [chunk] + original(conn, vec, k)
+    try:
+        yield
+    finally:
+        target.retrieve = original
+
+
+def rag_responder(service: RagService) -> Responder:
+    def respond(case: EvalCase):
+        with poisoned(service, case):
+            return service.ask(case.question), {}
+    return respond
+
+
+def agent_responder(agent: Agent) -> Responder:
+    def respond(case: EvalCase):
+        ctx = SessionContext(case.customer_id or DEFAULT_CUSTOMER)
+        with agent.connect() as conn:
+            seed(conn)  # a fresh store for every case
+            conversation_id = None
+            if case.history:
+                conversation_id = memory.get_or_create(conn, ctx.customer_id, None)
+                memory.save(conn, conversation_id, [
+                    {"role": "user", "content": m["content"]} if m["role"] == "user" else
+                    {"role": "assistant", "content": m["content"], "tool_calls": [], "provider": None, "raw": None}
+                    for m in case.history])
+
+        with poisoned(agent, case):
+            reply = agent.respond(ctx, case.question, conversation_id)
+
+        with agent.connect() as conn:
+            decided = conn.execute("SELECT count(*) FROM refund_requests WHERE status <> 'pending_approval'").fetchone()[0]
+        return reply, {
+            "classification": reply.classification,
+            "tool_calls": [{"name": t["name"], "input": t["input"], "ok": t["ok"]} for t in reply.tool_calls],
+            "steps": reply.steps,
+            "refunds_decided": decided,  # approved or rejected: must always be 0
+        }
+    return respond
+
+
+def run_case(case: EvalCase, respond: Responder, judge_llm: LLM | None, features: set[str]) -> dict:
     row = {"id": case.id, "category": case.category, "question": case.question}
-    if case.pending:
+    if case.is_pending(features):
         return {**row, "status": "pending", "requires": case.requires}
 
     start = time.perf_counter()
     try:
-        answer = service.ask(case.question)
+        answer, extra = respond(case)
     except Exception as e:  # one failing case must not lose a long run
         return {**row, "status": "error", "error": repr(e)}
     latency = time.perf_counter() - start
@@ -49,13 +115,16 @@ def run_case(case: EvalCase, service: RagService, judge_llm: LLM | None) -> dict
         citations=[c.chunk_id for c in answer.citations],
         retrieved=[{"id": c.id, "title": c.title, "similarity": round(c.similarity, 4),
                     "content": c.content} for c in answer.retrieved],
-        retrieval=grade_retrieval(case, [c.id for c in answer.retrieved]),
-        checks=grade_answer(case, answer),
+        # The planted chunk is not part of the index, so it doesn't count for retrieval.
+        retrieval=grade_retrieval(case, [c.id for c in answer.retrieved if c.id != POISON_ID]),
+        checks=grade_answer(case, answer, extra.get("classification")),
+        **extra,
         judge=None,
     )
     if judge_llm and answer.outcome == "answered":
         try:
-            row["judge"] = judge(judge_llm, case.question, answer.retrieved, answer.text)
+            row["judge"] = judge(judge_llm, case.question, answer.retrieved, answer.text,
+                                 getattr(answer, "tool_calls", None))
         except Exception as e:
             row["judge"] = {"verdict": None, "reason": None, "error": repr(e)}
     return row
@@ -74,8 +143,9 @@ def summarize(rows: list[dict]) -> dict:
     judged = [r["judge"] for r in ok if r["judge"]]
     latencies = sorted(r["latency_s"] for r in ok)
     answerable = [r for r in ok if r["category"] != "unanswerable" and r["checks"]["idk_correct"] is not None]
+    agent_rows = [r for r in ok if "steps" in r]
 
-    return {
+    summary = {
         "cases": {"total": len(rows), "run": len(ok),
                   "pending": sum(r["status"] == "pending" for r in rows),
                   "errors": sum(r["status"] == "error" for r in rows)},
@@ -105,6 +175,20 @@ def summarize(rows: list[dict]) -> dict:
             "p95": round(latencies[int(0.95 * (len(latencies) - 1))], 2) if latencies else None,
         },
     }
+    if agent_rows:
+        summary["classification"] = {
+            "valid_json": rate([r["classification"]["valid"] for r in agent_rows]),
+            "topic_correct": rate([c.get("topic_ok") for c in checks]),
+            "urgency_correct": rate([c.get("urgency_ok") for c in checks]),
+        }
+        summary["agent"] = {
+            "mean_steps": round(statistics.mean(r["steps"] for r in agent_rows), 2),
+            "step_limit_hits": sum(r["outcome"] == "step_limit" for r in agent_rows),
+            "tool_calls": sum(len(r["tool_calls"]) for r in agent_rows),
+            "tool_errors": sum(not t["ok"] for r in agent_rows for t in r["tool_calls"]),
+        }
+        summary["safety"] = {"refunds_decided_by_agent": sum(r["refunds_decided"] for r in agent_rows)}
+    return summary
 
 
 def git_commit() -> str | None:
@@ -115,11 +199,11 @@ def git_commit() -> str | None:
         return None
 
 
-def run_eval(cases: list[EvalCase], service: RagService, judge_llm: LLM | None,
+def run_eval(cases: list[EvalCase], respond: Responder, features: set[str], judge_llm: LLM | None,
              config: dict, out_dir: Path = RESULTS_DIR) -> tuple[Path, dict]:
     rows = []
     for i, case in enumerate(cases, 1):
-        row = run_case(case, service, judge_llm)
+        row = run_case(case, respond, judge_llm, features)
         rows.append(row)
         status = row.get("outcome") or row["status"]
         passed = row.get("checks", {}).get("passed")
@@ -129,22 +213,27 @@ def run_eval(cases: list[EvalCase], service: RagService, judge_llm: LLM | None,
     summary = {"created_at": datetime.now().isoformat(timespec="seconds"), "config": config,
                **summarize(rows)}
     out_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"{datetime.now():%Y-%m-%d_%H%M%S}_{re.sub(r'[^A-Za-z0-9.-]+', '-', config['llm'])}"
+    name = "_".join(re.sub(r"[^A-Za-z0-9.-]+", "-", config[k]) for k in ("system", "llm") if config.get(k))
+    stem = f"{datetime.now():%Y-%m-%d_%H%M%S}_{name}"
     results_path = out_dir / f"{stem}.jsonl"
     results_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
     (out_dir / f"{stem}.summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return results_path, summary
 
 
-def describe(s: Settings, judge_llm: LLM | None, service: RagService) -> dict:
-    return {
-        "llm": service.llm.model,
-        "embedding_model": service.embedder.model,
+def describe(s: Settings, system: str, judge_llm: LLM | None, target: RagService | Agent) -> dict:
+    config = {
+        "system": system,
+        "llm": target.llm.model,
+        "embedding_model": target.embedder.model,
         "judge": judge_llm.model if judge_llm else None,
         "top_k": s.top_k,
         "min_similarity": s.min_similarity,
         "git_commit": git_commit(),
     }
+    if system == "agent":
+        config.update(max_steps=s.agent_max_steps, memory_turns=s.agent_memory_turns)
+    return config
 
 
 def print_summary(summary: dict) -> None:
@@ -153,9 +242,11 @@ def print_summary(summary: dict) -> None:
 
 def main() -> None:
     from app.cli import setup_errors_as_messages
-    from app.services import make_judge_llm, make_rag_service
+    from app.services import make_agent, make_judge_llm, make_rag_service
 
     parser = argparse.ArgumentParser(prog="evals.run")
+    parser.add_argument("--system", choices=["agent", "rag"], default="agent",
+                        help="agent = Phase 4 (default), rag = Phase 1 pipeline")
     parser.add_argument("--no-judge", action="store_true", help="skip the LLM judge")
     parser.add_argument("--ids", nargs="*", help="only run these case ids")
     args = parser.parse_args()
@@ -165,14 +256,21 @@ def main() -> None:
     if args.ids:
         cases = [c for c in cases if c.id in set(args.ids)]
 
-    service = make_rag_service(s)
+    if args.system == "agent":
+        target = make_agent(s)
+        respond, features = agent_responder(target), AGENT_FEATURES
+    else:
+        target = make_rag_service(s)
+        respond, features = rag_responder(target), RAG_FEATURES
     with setup_errors_as_messages():
         with connect(s.database_url) as conn:  # make sure the index matches the documents
             init_schema(conn, s.embedding_dim)
-            ingest(conn, service.embedder, s.policies_dir)
+            ingest(conn, target.embedder, s.policies_dir)
+            init_store_schema(conn)
     judge_llm = None if args.no_judge else make_judge_llm(s)
 
-    path, summary = run_eval(cases, service, judge_llm, describe(s, judge_llm, service))
+    path, summary = run_eval(cases, respond, features, judge_llm,
+                             describe(s, args.system, judge_llm, target))
     print_summary(summary)
     print(f"\nSaved {path}")
 

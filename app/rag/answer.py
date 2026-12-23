@@ -111,11 +111,12 @@ class RagService:
         self.embedder = embedder
         self.llm = llm
         self.connect = connect
+        self.retrieve = retrieve  # an attribute so evals can plant a poisoned document
 
     def ask(self, question: str) -> Answer:
         query_vector = self.embedder.embed_query(question)
         with self.connect() as conn:
-            chunks = retrieve(conn, query_vector, self.settings.top_k)
+            chunks = self.retrieve(conn, query_vector, self.settings.top_k)
 
         top = chunks[0].similarity if chunks else 0.0
         if top < self.settings.min_similarity:

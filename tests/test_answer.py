@@ -3,7 +3,6 @@
 import pytest
 
 from app.llm import LLMResult
-from app.rag import answer as answer_module
 from app.rag.answer import (
     IDK_MESSAGE,
     SYSTEM_PROMPT,
@@ -29,9 +28,10 @@ class NullConn:
 
 
 def make_service(settings, monkeypatch, llm_text="", refused=False, chunks=CHUNKS):
-    monkeypatch.setattr(answer_module, "retrieve", lambda conn, vec, k: chunks)
     llm = FakeLLM(LLMResult(llm_text, refused=refused))
-    return RagService(settings, FakeEmbedder(), llm, NullConn), llm
+    service = RagService(settings, FakeEmbedder(), llm, NullConn)
+    service.retrieve = lambda conn, vec, k: chunks
+    return service, llm
 
 
 def test_low_similarity_returns_idk_without_calling_llm(settings, monkeypatch):

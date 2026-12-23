@@ -57,3 +57,22 @@ CREATE TABLE IF NOT EXISTS refund_requests (
 -- requests race past the check in code.
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_refund_per_order
     ON refund_requests (order_id) WHERE status IN ('pending_approval', 'approved');
+
+-- Conversation memory (Phase 4). Messages are stored exactly as sent to the LLM, so a
+-- conversation replays identically on the next turn.
+CREATE TABLE IF NOT EXISTS conversations (
+    id          TEXT PRIMARY KEY,                       -- random UUID
+    customer_id TEXT NOT NULL REFERENCES customers(id),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id              BIGSERIAL PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id),
+    role            TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool')),
+    content         JSONB NOT NULL,                     -- provider-neutral message (app/llm.py)
+    display         TEXT,                               -- what the customer saw / typed
+    classification  JSONB,                              -- topic + urgency, on user messages
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS messages_conversation_idx ON messages (conversation_id, id);

@@ -4,6 +4,9 @@
     python -m app.cli ask "Can I return headphones after 20 days?"
     python -m app.cli seed                       # reset the fake store data
     python -m app.cli tool get_order '{"order_id": "ORD-10001"}' --customer CUST-001
+    python -m app.cli chat --customer CUST-001  # talk to the agent
+    python -m app.cli refunds                    # list pending refund requests
+    python -m app.cli refunds approve 1 --reviewer "Sam"
 """
 
 import argparse
@@ -16,7 +19,8 @@ import httpx
 from app.config import get_settings
 from app.db import SchemaMismatch, connect, init_schema, init_store_schema
 from app.rag.ingest import ingest
-from app.services import get_rag_service, make_embedder
+from app.services import get_agent, get_rag_service, make_embedder
+from app.store.approvals import DecisionError, decide_refund, list_refunds
 from app.store.seed import seed
 from app.tools.registry import run_tool
 from app.tools.schemas import SessionContext
@@ -70,6 +74,37 @@ def cmd_tool(name: str, raw_input: str, customer_id: str) -> None:
     print(json.dumps({"ok": result.ok, "content": result.content}, indent=2))
 
 
+def cmd_chat(customer_id: str) -> None:
+    agent = get_agent()
+    ctx = SessionContext(customer_id)
+    conversation_id = None
+    print(f"Chatting as {customer_id}. Empty line to quit.")
+    while message := input("\nyou> ").strip():
+        start = time.perf_counter()
+        reply = agent.respond(ctx, message, conversation_id)
+        conversation_id = reply.conversation_id
+        print(f"\nagent> {reply.text}")
+        for c in reply.citations:
+            print(f"  [{c.number}] {c.title}")
+        tools = ", ".join(f"{t['name']}({'ok' if t['ok'] else 'error'})" for t in reply.tool_calls)
+        c = reply.classification
+        print(f"  ({reply.outcome}; {c['topic']}/{c['urgency']}; steps={reply.steps}; "
+              f"tools=[{tools}]; {time.perf_counter() - start:.1f}s)")
+
+
+def cmd_refunds(action: str | None, refund_id: int | None, reviewer: str | None) -> None:
+    with connect(get_settings().database_url) as conn:
+        if action is None:
+            for r in list_refunds(conn):
+                print(f"{r['id']:>4}  {r['order_id']}  {r['customer_name']:<12} ${r['amount']:>8}  {r['reason']}")
+            return
+        try:
+            status = decide_refund(conn, refund_id, action == "approve", reviewer or "")
+        except DecisionError as e:
+            raise SystemExit(str(e)) from None
+    print(f"Refund request {refund_id}: {status} by {reviewer}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="app.cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -83,6 +118,12 @@ def main() -> None:
     tool.add_argument("name")
     tool.add_argument("input", help="tool input as JSON")
     tool.add_argument("--customer", required=True, help="session customer id, e.g. CUST-001")
+    chat = sub.add_parser("chat", help="chat with the agent as a customer")
+    chat.add_argument("--customer", required=True, help="session customer id, e.g. CUST-001")
+    refunds = sub.add_parser("refunds", help="list pending refunds, or approve/reject one (human only)")
+    refunds.add_argument("action", nargs="?", choices=["approve", "reject"])
+    refunds.add_argument("refund_id", nargs="?", type=int)
+    refunds.add_argument("--reviewer", help="your name, recorded with the decision")
     args = parser.parse_args()
 
     with setup_errors_as_messages():
@@ -92,8 +133,14 @@ def main() -> None:
             cmd_ask(args.question)
         elif args.command == "seed":
             cmd_seed()
-        else:
+        elif args.command == "tool":
             cmd_tool(args.name, args.input, args.customer)
+        elif args.command == "chat":
+            cmd_chat(args.customer)
+        else:
+            if args.action and args.refund_id is None:
+                parser.error("refunds approve/reject needs a refund id")
+            cmd_refunds(args.action, args.refund_id, args.reviewer)
 
 
 if __name__ == "__main__":

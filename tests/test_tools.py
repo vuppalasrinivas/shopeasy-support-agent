@@ -1,25 +1,17 @@
 """Tools against a real Postgres: validation, ownership and refund rules."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
 import psycopg
 import pytest
 
-from app.db import init_store_schema
 from app.store.seed import seed
 from app.tools.registry import TOOLS, run_tool, tool_definitions
 from app.tools.schemas import SessionContext
+from tests.conftest import NOW
 
-NOW = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 ALICE = SessionContext("CUST-001")  # owns ORD-10001, 10003, 10004, 10008
 BOB = SessionContext("CUST-002")    # owns ORD-10002, 10006
-
-
-@pytest.fixture
-def store(db_conn):
-    init_store_schema(db_conn)
-    seed(db_conn, now=NOW)
-    return db_conn
 
 
 def run(conn, ctx, name, **inp):

@@ -1,19 +1,22 @@
 import os
 import re
 import zlib
+from datetime import datetime, timezone
 
 import numpy as np
 import psycopg
 import pytest
 
 from app.config import Settings
-from app.db import connect, init_schema
+from app.db import connect, init_schema, init_store_schema
 from app.llm import LLMResult
+from app.store.seed import seed
 
 TEST_DATABASE_URL = os.environ.get(
     "TEST_DATABASE_URL", "postgresql://shopeasy:shopeasy@localhost:5433/shopeasy_test"
 )
 DIM = 1024
+NOW = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)  # fixed clock for store data
 
 
 class FakeEmbedder:
@@ -72,3 +75,11 @@ def db_conn():
     init_schema(conn, DIM)
     yield conn
     conn.close()
+
+
+@pytest.fixture
+def store(db_conn):
+    """Store tables with the deterministic seed data, relative to NOW."""
+    init_store_schema(db_conn)
+    seed(db_conn, now=NOW)
+    return db_conn

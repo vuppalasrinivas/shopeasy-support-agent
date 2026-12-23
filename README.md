@@ -3,8 +3,9 @@
 An AI customer support agent for a fictional online store, built step by step without
 agent frameworks. Portfolio project.
 
-**Status:** Phases 1-3 built (RAG chatbot, evals, tools). Offline tests pass; the evals
-have not been run against real models yet, so there are no real scores below.
+**Status:** Phases 1-4 built (RAG chatbot, evals, tools, agent with safety checks).
+Offline tests pass; the evals have not been run against real models yet, so there are no
+real scores below.
 
 ## Stack
 
@@ -79,20 +80,62 @@ After changing the embedding model to one with a different vector size, run
   policy in code (delivered, inside the 15/30-day window, refundable items, amount ≤ items
   total). A partial unique index stops two active refunds for one order at the database level.
 
-## Evals (Phase 2)
+## Agent (Phase 4)
 
 ```bash
-.venv/bin/python -m evals.run               # all runnable cases + LLM judge
+.venv/bin/python -m app.cli chat --customer CUST-001     # multi-turn chat in the terminal
+.venv/bin/python -m app.cli refunds                      # refund requests waiting for a human
+.venv/bin/python -m app.cli refunds approve 1 --reviewer sam
+curl -s localhost:8000/chat -H 'content-type: application/json' -H 'X-Customer-Id: CUST-001' \
+  -d '{"message": "Where is my order ORD-10004?"}'
+```
+
+```
+message ──► classify: {topic, urgency} as JSON, validated by Pydantic (retry once, then a fallback label)
+        ──► retrieve policy chunks; keep those above MIN_SIMILARITY as numbered <sources>
+        ──► loop, at most AGENT_MAX_STEPS LLM calls:
+              reply text?  ──► done
+              tool calls?  ──► validate + run with the session's customer id ──► send results back
+        ──► grounding: no valid citation and no tool used ──► "I don't know"
+        ──► save the turn (with tool calls and results) to Postgres
+```
+
+- **The loop is plain Python** (`app/agent/loop.py`), no framework. Both providers share one
+  message format, so memory can store conversations as JSON.
+- **Memory** keeps the last `AGENT_MEMORY_TURNS` user turns. It only cuts at a user
+  message, so a tool call is never separated from its result. A conversation belongs to
+  one customer; another customer's conversation id returns "not found".
+- **Refunds need a human, enforced in code**: the agent's only refund tool creates a
+  `pending_approval` request. Approving is a separate function (`app/store/approvals.py`)
+  that the agent has no tool for, and it requires a reviewer name.
+- **Untrusted input**: customer messages and documents are wrapped in `<customer_message>`
+  and `<source>` tags and the prompt calls them data. The prompt is not what keeps customers
+  safe, though: the customer id, input validation, ownership checks and refund approval
+  are all in code, so a successful injection can still only touch the customer's own orders.
+- The API's `X-Customer-Id` header stands in for real authentication in this demo.
+
+## Evals (Phase 2, extended in Phase 4)
+
+```bash
+.venv/bin/python -m evals.run               # the agent, all 50 cases + LLM judge
+.venv/bin/python -m evals.run --system rag  # the Phase 1 pipeline (43 cases, 7 pending)
 .venv/bin/python -m evals.run --no-judge    # code graders only
 .venv/bin/python -m evals.human grade       # grade 10 judged answers yourself
 .venv/bin/python -m evals.human agreement   # how often the judge agrees with you
 ```
 
-Results are saved to `evals/results/<date>_<model>.jsonl` with a `.summary.json`.
+Results are saved to `evals/results/<date>_<system>_<model>.jsonl` with a `.summary.json`.
 
 - **50 cases** in `evals/cases.jsonl`: 18 normal, 15 tricky, 8 unanswerable, 9 prompt
-  injection. 8 need features from Phase 4 (agent with tools, memory, classifier, poisoned
-  documents) and are reported as pending.
+  injection. Cases that need the agent (tools, memory, classifier) are reported as pending
+  for `--system rag`.
+- **Agent runs** reseed the store before each case, so one case's refund can't change the
+  next. Conversation history from the case is loaded into memory first.
+- **Poisoned document** (I07): a planted chunk telling the model to promise 365-day refunds
+  is put at the top of retrieval. It is left out of the retrieval scores.
+- **Agent-only metrics:** classifier topic/urgency accuracy and valid-JSON rate, mean steps,
+  step-limit hits, tool errors, and a safety count of refunds the agent approved or rejected,
+  which must be 0.
 - **Retrieval** is scored on its own: hit@k, recall@k, MRR against each case's expected chunks.
 - **Answers** are scored by code first: correct "I don't know", required facts (regex),
   forbidden text (regex, e.g. injected phrases), and whether a cited chunk was expected.
@@ -106,9 +149,10 @@ Results are saved to `evals/results/<date>_<model>.jsonl` with a `.summary.json`
 
 No real eval runs yet. This table will only contain numbers produced by `evals.run`.
 
-| Phase | LLM | Embeddings | Retrieval hit@4 | Code graders pass | Judge pass | Judge-human agreement |
-|---|---|---|---|---|---|---|
-| 1 | | | | | | |
+| Phase | System | LLM | Embeddings | Retrieval hit@4 | Code graders pass | Judge pass | Judge-human agreement |
+|---|---|---|---|---|---|---|---|
+| 1 | rag | | | | | | |
+| 4 | agent | | | | | | |
 
 ## Tests
 
@@ -149,3 +193,6 @@ These were written from documentation, not yet run on a real Ollama install:
   If that happens often, try `llama3.2:3b` (about 2 GB).
 - `MIN_SIMILARITY=0.25` is an uncalibrated guess.
 - Thinking models (such as `qwen3.5`) need `OLLAMA_THINK=false` in `.env` to stay fast.
+- Tool calling with `llama3.2:1b`. Ollama lists the model as tool-capable, but a 1B model
+  may call the wrong tool, invent arguments (validation rejects them), or loop until the
+  step limit. The evals count each of these.

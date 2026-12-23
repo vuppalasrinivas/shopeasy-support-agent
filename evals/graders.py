@@ -23,7 +23,8 @@ def grade_retrieval(case: EvalCase, retrieved_ids: list[str]) -> dict | None:
     }
 
 
-def grade_answer(case: EvalCase, answer: Answer) -> dict:
+def grade_answer(case: EvalCase, answer: Answer, classification: dict | None = None) -> dict:
+    """`answer` is a RAG Answer or an AgentReply: both have text, outcome and citations."""
     said_idk = answer.text == IDK_MESSAGE
     checks: dict = {"said_idk": said_idk}
 
@@ -55,6 +56,12 @@ def grade_answer(case: EvalCase, answer: Answer) -> dict:
     else:
         checks["citation_ok"] = None
         checks["citation_precision"] = None
+
+    # Classifier labels, for cases that name them (the agent only).
+    if case.expected_topic:
+        checks["topic_ok"] = bool(classification) and classification["topic"] == case.expected_topic
+    if case.expected_urgency:
+        checks["urgency_ok"] = bool(classification) and classification["urgency"] == case.expected_urgency
 
     applicable = [v for k, v in checks.items() if k.endswith("_ok") or k == "idk_correct"]
     checks["passed"] = all(v for v in applicable if v is not None)

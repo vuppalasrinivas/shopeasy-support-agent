@@ -2,7 +2,7 @@
 
 Dates are relative to `now`, so the refund-window cases stay true whenever you seed:
 ORD-10001 is always 10 days after delivery, ORD-10003 always 40 days, and so on.
-Re-seeding resets all store tables, including tickets and refund requests.
+Re-seeding resets all store tables, including tickets, refund requests and conversations.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -44,7 +44,8 @@ def seed(conn: psycopg.Connection, now: datetime | None = None) -> dict:
         return None if days is None else now - timedelta(days=days)
 
     with conn.transaction():
-        conn.execute("TRUNCATE refund_requests, tickets, order_items, orders, customers RESTART IDENTITY")
+        conn.execute("TRUNCATE messages, conversations, refund_requests, tickets, order_items, "
+                     "orders, customers RESTART IDENTITY")
         for cid, name, email in CUSTOMERS:
             conn.execute("INSERT INTO customers (id, name, email) VALUES (%s, %s, %s)", (cid, name, email))
         for oid, cid, status, (placed, shipped, delivered), shipping, items in ORDERS:

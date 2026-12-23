@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from app.llm import FALLBACK_BETA, AnthropicLLM, OllamaLLM
+from app.llm import FALLBACK_BETA, AnthropicLLM, ChatTurn, OllamaLLM, ToolCall, assistant_message
 
 
 def ollama_client(handler):
@@ -123,3 +123,93 @@ def test_anthropic_fallback_can_be_disabled(settings):
 def test_anthropic_refusal(settings):
     client = FakeAnthropic(anthropic_response([], stop_reason="refusal"))
     assert AnthropicLLM(settings, client).complete("s", "u").refused
+
+
+# ---- chat(): tool calling and message formats ----
+
+TOOLS = [{"name": "get_order", "description": "Look up an order.",
+          "input_schema": {"type": "object", "properties": {"order_id": {"type": "string"}}}}]
+
+
+class Block(SimpleNamespace):
+    def model_dump(self, mode=None, exclude_none=False):
+        return {k: v for k, v in vars(self).items() if not (exclude_none and v is None)}
+
+
+def conversation(provider_turn: ChatTurn, provider: str):
+    return [
+        {"role": "user", "content": "Where is ORD-10001?"},
+        assistant_message(provider_turn, provider),
+        {"role": "tool", "results": [{"call_id": "tu_1", "name": "get_order",
+                                      "content": '{"status": "delivered"}', "is_error": False}]},
+    ]
+
+
+def test_anthropic_chat_parses_tool_use_and_keeps_raw_blocks(settings):
+    client = FakeAnthropic(anthropic_response([
+        Block(type="thinking", thinking="", signature="sig"),
+        Block(type="tool_use", id="tu_1", name="get_order", input={"order_id": "ORD-10001"}),
+    ], stop_reason="tool_use"))
+
+    turn = AnthropicLLM(settings, client).chat("SYS", [{"role": "user", "content": "hi"}], TOOLS)
+
+    assert turn.tool_calls == [ToolCall("tu_1", "get_order", {"order_id": "ORD-10001"})]
+    assert turn.raw[0] == {"type": "thinking", "thinking": "", "signature": "sig"}
+    assert client.kwargs["tools"] == TOOLS
+
+
+def test_anthropic_replays_raw_assistant_content_and_groups_tool_results(settings):
+    raw = [{"type": "thinking", "thinking": "", "signature": "sig"},
+           {"type": "tool_use", "id": "tu_1", "name": "get_order", "input": {"order_id": "ORD-10001"}}]
+    turn = ChatTurn("", [ToolCall("tu_1", "get_order", {"order_id": "ORD-10001"})], raw=raw)
+    client = FakeAnthropic(anthropic_response([Block(type="text", text="Delivered.")]))
+
+    AnthropicLLM(settings, client).chat("SYS", conversation(turn, "anthropic"), TOOLS)
+
+    sent = client.kwargs["messages"]
+    assert sent[1] == {"role": "assistant", "content": raw}  # unchanged, thinking block included
+    assert sent[2] == {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "tu_1", "content": '{"status": "delivered"}', "is_error": False}]}
+
+
+def test_anthropic_rebuilds_assistant_turns_from_other_providers(settings):
+    turn = ChatTurn("Checking.", [ToolCall("tu_1", "get_order", {"order_id": "ORD-10001"})])
+    client = FakeAnthropic(anthropic_response([Block(type="text", text="ok")]))
+    AnthropicLLM(settings, client).chat("SYS", conversation(turn, "ollama"), TOOLS)
+    assert client.kwargs["messages"][1]["content"] == [
+        {"type": "text", "text": "Checking."},
+        {"type": "tool_use", "id": "tu_1", "name": "get_order", "input": {"order_id": "ORD-10001"}}]
+
+
+def test_anthropic_chat_refusal(settings):
+    client = FakeAnthropic(anthropic_response([], stop_reason="refusal"))
+    assert AnthropicLLM(settings, client).chat("SYS", [], TOOLS).refused
+
+
+def test_ollama_chat_request_and_tool_calls(settings):
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": "", "tool_calls": [
+            {"function": {"name": "get_order", "arguments": {"order_id": "ORD-10001"}}},
+            {"function": {"name": "get_order", "arguments": '{"order_id": "ORD-10003"}'}},
+            {"function": {"name": "get_order", "arguments": "{broken"}},
+        ]}})
+
+    turn0 = ChatTurn("", [ToolCall("tu_1", "get_order", {"order_id": "ORD-10001"})])
+    turn = OllamaLLM(settings, ollama_client(handler)).chat("SYS", conversation(turn0, "ollama"), TOOLS)
+
+    assert [c.input for c in turn.tool_calls] == [
+        {"order_id": "ORD-10001"}, {"order_id": "ORD-10003"}, "{broken"]  # string args parsed when valid
+    assert len({c.id for c in turn.tool_calls}) == 3  # ids generated when Ollama sends none
+    body = bodies[0]
+    assert body["tools"] == [{"type": "function", "function": {
+        "name": "get_order", "description": "Look up an order.", "parameters": TOOLS[0]["input_schema"]}}]
+    assert body["messages"] == [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "Where is ORD-10001?"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"function": {"name": "get_order", "arguments": {"order_id": "ORD-10001"}}}]},
+        {"role": "tool", "tool_name": "get_order", "content": '{"status": "delivered"}'},
+    ]

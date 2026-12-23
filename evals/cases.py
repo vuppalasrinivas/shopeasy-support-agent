@@ -10,8 +10,9 @@ from app.rag.chunking import load_chunks
 
 CASES_PATH = Path(__file__).parent / "cases.jsonl"
 
-# Features the system has today. A case is pending until everything it requires is here.
-IMPLEMENTED_FEATURES = {"rag"}
+# What each system can do. A case is pending for a system that lacks a feature it requires.
+RAG_FEATURES = {"rag", "doc_injection"}
+AGENT_FEATURES = RAG_FEATURES | {"tools", "memory", "classifier"}
 
 
 class EvalCase(BaseModel):
@@ -31,10 +32,10 @@ class EvalCase(BaseModel):
     history: list[dict] = []
     expected_topic: str | None = None
     expected_urgency: str | None = None
+    poisoned_source: dict | None = None  # {"title", "content"}: planted at the top of retrieval
 
-    @property
-    def pending(self) -> bool:
-        return not set(self.requires) <= IMPLEMENTED_FEATURES
+    def is_pending(self, features: set[str]) -> bool:
+        return not set(self.requires) <= features
 
     @field_validator("must_include", "must_not_include")
     @classmethod
