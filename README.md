@@ -10,8 +10,8 @@ models.
 
 | Part | Default (free, local) | Alternative (API keys) |
 |---|---|---|
-| LLM | Ollama `qwen3.5:4b` | Anthropic `claude-opus-5-5` |
-| Embeddings | Ollama `qwen3-embedding:0.6b` (1024 dims) | Voyage AI `voyage-4` (1024 dims) |
+| LLM | Ollama `llama3.2:1b` | Anthropic `claude-opus-5-5` |
+| Embeddings | Ollama `nomic-embed-text` (768 dims) | Voyage AI `voyage-4` (1024 dims) |
 | Vector store | PostgreSQL 17 + pgvector (Docker) | |
 | API | FastAPI | |
 | Tests | pytest | |
@@ -24,11 +24,11 @@ live in `app/config.py` and can be overridden from `.env`.
 Requires Python 3.10+, Docker, and Ollama.
 
 ```bash
-# 1. Ollama + models (about 4.5 GB)
+# 1. Ollama + models (about 1.6 GB)
 brew install ollama            # or download the app from ollama.com
 ollama serve                   # leave running (the desktop app does this for you)
-ollama pull qwen3.5:4b
-ollama pull qwen3-embedding:0.6b
+ollama pull llama3.2:1b
+ollama pull nomic-embed-text
 
 # 2. Python environment
 python3 -m venv .venv
@@ -67,7 +67,7 @@ After changing the embedding model to one with a different vector size, run
 ## How Phase 1 works
 
 ```
-question ──► embed (queries get an instruction prefix; documents don't)
+question ──► embed ("search_query: " prefix; documents use "search_document: ")
          ──► pgvector: top 4 chunks by cosine similarity
          ──► best similarity < MIN_SIMILARITY?  ──yes──► "I don't know" (no LLM call)
          ──► LLM: rules in the system prompt; numbered <source> blocks + <question> in the user turn
@@ -88,8 +88,10 @@ question ──► embed (queries get an instruction prefix; documents don't)
 
 These were written from documentation, not yet run on a real Ollama install:
 
-- `"think": false` disables thinking for `qwen3.5:4b`. If replies are slow or contain
-  reasoning, switch `OLLAMA_MODEL` to `gemma3:4b` (no thinking mode).
-- `qwen3-embedding:0.6b` returns 1024-dimensional vectors. If not, `ingest` stops with a
-  clear error naming the real size; set `EMBEDDING_DIM` and run `ingest --rebuild`.
+- `nomic-embed-text` returns 768-dimensional vectors. If not, `ingest` stops with a clear
+  error naming the real size; set `OLLAMA_EMBEDDING_DIM` and run `ingest --rebuild`.
+- `llama3.2:1b` is very small. It may not follow the `[n]` citation format or the
+  "I don't know" rule reliably; uncited answers are turned into "I don't know" by code.
+  If that happens often, try `llama3.2:3b` (about 2 GB).
 - `MIN_SIMILARITY=0.25` is an uncalibrated guess.
+- Thinking models (such as `qwen3.5`) need `OLLAMA_THINK=false` in `.env` to stay fast.

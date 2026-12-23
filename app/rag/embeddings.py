@@ -24,14 +24,16 @@ def check_dims(vectors: list[list[float]], dim: int, model: str) -> list[list[fl
 
 
 class OllamaEmbedder:
-    """Calls Ollama's /api/embed endpoint. Queries get an instruction prefix."""
+    """Calls Ollama's /api/embed endpoint. Queries and documents get different prefixes."""
 
     BATCH_SIZE = 32
 
-    def __init__(self, model: str, dim: int, query_instruction: str, http: httpx.Client):
+    def __init__(self, model: str, dim: int, query_prefix: str, document_prefix: str,
+                 http: httpx.Client):
         self.model = model
         self.dim = dim
-        self.query_instruction = query_instruction
+        self.query_prefix = query_prefix
+        self.document_prefix = document_prefix
         self.http = http
 
     def _embed(self, texts: list[str]) -> list[list[float]]:
@@ -45,10 +47,10 @@ class OllamaEmbedder:
         return check_dims(vectors, self.dim, self.model)
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return self._embed(texts)
+        return self._embed([self.document_prefix + t for t in texts])
 
     def embed_query(self, text: str) -> list[float]:
-        return self._embed([self.query_instruction + text])[0]
+        return self._embed([self.query_prefix + text])[0]
 
 
 class VoyageEmbedder:

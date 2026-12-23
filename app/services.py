@@ -15,7 +15,8 @@ def make_embedder(s: Settings) -> Embedder:
     if s.embedding_provider == "voyage":
         return VoyageEmbedder(s.voyage_model, s.embedding_dim, s.voyage_api_key, s.voyage_url,
                               httpx.Client(timeout=60))
-    return OllamaEmbedder(s.ollama_embedding_model, s.embedding_dim, s.ollama_query_instruction,
+    return OllamaEmbedder(s.ollama_embedding_model, s.embedding_dim,
+                          s.ollama_query_prefix, s.ollama_document_prefix,
                           httpx.Client(base_url=s.ollama_url, timeout=s.ollama_timeout_s))
 
 

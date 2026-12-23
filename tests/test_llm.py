@@ -30,8 +30,20 @@ def test_ollama_request_and_response(settings):
     assert body["model"] == settings.ollama_model
     assert body["messages"] == [{"role": "system", "content": "SYS"}, {"role": "user", "content": "USER"}]
     assert body["stream"] is False
-    assert body["think"] is False
+    assert "think" not in body  # unset by default: models without thinking may reject it
     assert body["options"] == {"temperature": 0, "num_ctx": settings.ollama_num_ctx}
+
+
+def test_ollama_think_sent_only_when_configured(settings):
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"content": "x"}})
+
+    s = settings.model_copy(update={"ollama_think": False})
+    OllamaLLM(s, ollama_client(handler)).complete("s", "u")
+    assert bodies[0]["think"] is False
 
 
 def test_ollama_strips_inline_reasoning(settings):

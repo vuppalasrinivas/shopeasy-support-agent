@@ -12,7 +12,7 @@ def mock_client(handler, base_url="http://test"):
     return httpx.Client(base_url=base_url, transport=httpx.MockTransport(handler))
 
 
-def test_ollama_prefixes_queries_but_not_documents():
+def test_ollama_uses_separate_query_and_document_prefixes():
     inputs = []
 
     def handler(request):
@@ -22,11 +22,12 @@ def test_ollama_prefixes_queries_but_not_documents():
         inputs.append(body["input"])
         return httpx.Response(200, json={"embeddings": [[0.1, 0.2, 0.3]] * len(body["input"])})
 
-    e = OllamaEmbedder("embed-model", 3, "Instruct: find policy\nQuery: ", mock_client(handler))
+    e = OllamaEmbedder("embed-model", 3, "search_query: ", "search_document: ", mock_client(handler))
 
     assert e.embed_documents(["doc a", "doc b"]) == [[0.1, 0.2, 0.3]] * 2
     assert e.embed_query("can I return it?") == [0.1, 0.2, 0.3]
-    assert inputs == [["doc a", "doc b"], ["Instruct: find policy\nQuery: can I return it?"]]
+    assert inputs == [["search_document: doc a", "search_document: doc b"],
+                      ["search_query: can I return it?"]]
 
 
 def test_ollama_batches_large_inputs():
@@ -37,14 +38,14 @@ def test_ollama_batches_large_inputs():
         sizes.append(n)
         return httpx.Response(200, json={"embeddings": [[1.0]] * n})
 
-    e = OllamaEmbedder("m", 1, "", mock_client(handler))
+    e = OllamaEmbedder("m", 1, "", "", mock_client(handler))
     assert len(e.embed_documents(["x"] * 70)) == 70
     assert sizes == [32, 32, 6]
 
 
 def test_wrong_dimension_is_a_clear_error():
     handler = lambda r: httpx.Response(200, json={"embeddings": [[0.1, 0.2]]})
-    e = OllamaEmbedder("small-model", 1024, "", mock_client(handler))
+    e = OllamaEmbedder("small-model", 1024, "", "", mock_client(handler))
     with pytest.raises(ValueError, match="small-model returned 2 dimensions, config expects 1024"):
         e.embed_query("q")
 

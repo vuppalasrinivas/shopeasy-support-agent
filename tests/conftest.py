@@ -59,7 +59,7 @@ class FakeLLM:
 
 @pytest.fixture
 def settings():
-    return Settings(_env_file=None, database_url=TEST_DATABASE_URL, embedding_dim=DIM)
+    return Settings(_env_file=None, database_url=TEST_DATABASE_URL, ollama_embedding_dim=DIM)
 
 
 @pytest.fixture

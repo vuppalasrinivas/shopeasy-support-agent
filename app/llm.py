@@ -65,19 +65,18 @@ class OllamaLLM:
         self.http = http or httpx.Client(base_url=settings.ollama_url, timeout=settings.ollama_timeout_s)
 
     def complete(self, system: str, user: str) -> LLMResult:
-        response = self.http.post(
-            "/api/chat",
-            json={
-                "model": self.model,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                "stream": False,
-                "think": False,  # thinking is far too slow on CPU for a support reply
-                "options": {"temperature": 0, "num_ctx": self.settings.ollama_num_ctx},
-            },
-        )
+        body = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "stream": False,
+            "options": {"temperature": 0, "num_ctx": self.settings.ollama_num_ctx},
+        }
+        if self.settings.ollama_think is not None:
+            body["think"] = self.settings.ollama_think
+        response = self.http.post("/api/chat", json=body)
         response.raise_for_status()
         text = response.json()["message"]["content"]
         # Some models still emit their reasoning inline; never show it to customers.

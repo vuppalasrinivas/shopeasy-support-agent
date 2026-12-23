@@ -20,15 +20,17 @@ class Settings(BaseSettings):
 
     # --- Ollama (local) ---
     ollama_url: str = "http://localhost:11434"
-    ollama_model: str = "qwen3.5:4b"
+    ollama_model: str = "llama3.2:1b"
+    # Only sent when set. Use false for thinking models (e.g. qwen3.5) to keep replies fast;
+    # leave unset for models without a thinking mode (e.g. llama3.2).
+    ollama_think: bool | None = None
     ollama_num_ctx: int = 8192  # Ollama's default context is small; 4 chunks + rules need more
     ollama_timeout_s: float = 300  # CPU-only machines are slow
-    ollama_embedding_model: str = "qwen3-embedding:0.6b"
-    # Qwen3-Embedding expects an instruction on queries only (documents are embedded as-is).
-    ollama_query_instruction: str = (
-        "Instruct: Given a customer question, retrieve ShopEasy policy passages that answer it\n"
-        "Query: "
-    )
+    ollama_embedding_model: str = "nomic-embed-text"
+    ollama_embedding_dim: int = 768
+    # nomic-embed-text was trained with these task prefixes; other models may need different ones.
+    ollama_query_prefix: str = "search_query: "
+    ollama_document_prefix: str = "search_document: "
 
     # --- Anthropic ---
     anthropic_api_key: str | None = None
@@ -41,9 +43,14 @@ class Settings(BaseSettings):
     voyage_api_key: str | None = None
     voyage_url: str = "https://ai.mongodb.com/v1/embeddings"
     voyage_model: str = "voyage-4"
+    voyage_embedding_dim: int = 1024
 
-    # Must match the embedding model's output size. Both defaults produce 1024.
-    embedding_dim: int = 1024
+    @property
+    def embedding_dim(self) -> int:
+        """Vector size of the active embedding model; the DB column must match it."""
+        if self.embedding_provider == "voyage":
+            return self.voyage_embedding_dim
+        return self.ollama_embedding_dim
 
     # --- Retrieval ---
     policies_dir: Path = PROJECT_ROOT / "data" / "policies"
