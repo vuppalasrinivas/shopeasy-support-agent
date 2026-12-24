@@ -3,3 +3,6 @@
 /out
 *.tsbuildinfo
 next-env.d.ts
+
+# Keep the lockfile even if a global gitignore drops it: Docker runs `npm ci` from it.
+!package-lock.json
