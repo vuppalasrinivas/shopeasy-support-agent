@@ -23,7 +23,7 @@ from tests.scripted import RuleBasedLLM, keyword_retriever
 
 
 class PassThroughEmbedder:
-    """Hands the question text to keyword_retrieve instead of a vector."""
+    """No embedding model here: keyword_retriever matches the question text instead."""
 
     model = "keyword-match"
 

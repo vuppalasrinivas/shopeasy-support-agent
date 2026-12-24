@@ -30,7 +30,7 @@ class NullConn:
 def make_service(settings, monkeypatch, llm_text="", refused=False, chunks=CHUNKS):
     llm = FakeLLM(LLMResult(llm_text, refused=refused))
     service = RagService(settings, FakeEmbedder(), llm, NullConn)
-    service.retrieve = lambda conn, vec, k: chunks
+    service.retrieve = lambda conn, query, vec, k: chunks
     return service, llm
 
 

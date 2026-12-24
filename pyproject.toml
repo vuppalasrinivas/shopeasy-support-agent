@@ -16,6 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=9.0"]
+rerank = ["fastembed>=0.10"]  # Phase 8: local cross-encoder reranking (ONNX, no PyTorch)
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -30,5 +31,6 @@ testpaths = ["tests"]
 markers = [
     "live: calls the real Anthropic and Voyage APIs (needs keys in .env)",
     "ollama: calls a local Ollama server (needs the models pulled)",
+    "rerank: runs the real fastembed cross-encoder (needs the rerank extra; downloads 80 MB)",
 ]
-addopts = "-m 'not live and not ollama'"
+addopts = "-m 'not live and not ollama and not rerank'"

@@ -39,7 +39,7 @@ from app.config import Settings
 from app.llm import LLM, assistant_message
 from app.rag.answer import IDK_MESSAGE, REFUSAL_MESSAGE, Citation, extract_citations, is_idk
 from app.rag.embeddings import Embedder
-from app.rag.retrieve import RetrievedChunk, retrieve
+from app.rag.retrieve import RetrievedChunk, make_retriever
 from app.tools.registry import DirectTools, ToolResult
 from app.tools.schemas import SessionContext
 
@@ -127,7 +127,7 @@ class Agent:
         self.small_llm = small_llm or llm
         self.connect = connect
         self.log_requests = True  # evals turn this off so the admin metrics show real traffic only
-        self.retrieve = retrieve  # an attribute so evals can plant a poisoned document
+        self.retrieve = make_retriever(settings)  # an attribute so evals can plant a poisoned document
         self.clock = lambda: datetime.now(timezone.utc)  # replaceable in tests
         self.tools = tools or DirectTools()  # or McpTools (AGENT_TOOLS=mcp)
 
@@ -175,11 +175,11 @@ class Agent:
             ctx = replace(ctx, conversation_id=conversation_id, urgency=classification.urgency)
 
             emit({"type": "status", "text": "Searching ShopEasy policies"})
-            retrieved = self.retrieve(conn, self.embedder.embed_query(message), self.settings.top_k)
+            retrieved = self.retrieve(conn, message, self.embedder.embed_query(message), self.settings.top_k)
             chunks = [c for c in retrieved if c.similarity >= self.settings.min_similarity]
             new = [{"role": "user", "content": build_turn_message(message, chunks)}]
 
-            top = retrieved[0].similarity if retrieved else 0.0
+            top = max((c.similarity for c in retrieved), default=0.0)  # reranking may move the best match
             route = choose_route(message, history, label, top, self.settings)
             llm = self.small_llm if route.tier == "small" else self.llm
 

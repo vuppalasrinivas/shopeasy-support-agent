@@ -34,7 +34,7 @@ from pydantic import ValidationError
 from app.config import Settings, get_settings
 from app.db import connect
 from app.rag.embeddings import Embedder, make_embedder
-from app.rag.retrieve import retrieve
+from app.rag.retrieve import make_retriever
 from app.tools.registry import ToolResult, format_validation_error, log_tool_call, run_tool, tool_definitions
 from app.tools.schemas import SearchPoliciesInput, SessionContext
 
@@ -76,6 +76,7 @@ class ShopEasyTools:
         self.customer_id = customer_id
         self.names = {t.name for t in tool_list()}
         self.lock = threading.Lock()  # a psycopg connection serves one call at a time
+        self.retrieve = make_retriever(settings)
 
     def call(self, name: str, arguments: dict | None, meta: dict | None) -> ToolResult:
         with self.lock:
@@ -112,7 +113,7 @@ class ShopEasyTools:
         except Exception:
             log.exception("embedding failed")
             return ToolResult(False, "Policy search is unavailable right now. Try again later.")
-        chunks = retrieve(self.conn, vector, self.settings.top_k)
+        chunks = self.retrieve(self.conn, inp.query, vector, self.settings.top_k)
         return ToolResult(True, {"results": [
             {"id": c.id, "title": c.title, "content": c.content, "similarity": round(c.similarity, 3)}
             for c in chunks if c.similarity >= self.settings.min_similarity]})

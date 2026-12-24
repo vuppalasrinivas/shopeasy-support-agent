@@ -8,8 +8,8 @@ customer's own orders, opens tickets, and submits refund requests that only a hu
 approve. Every message is classified, routed to a small or large model, and logged with
 its latency, tokens, cost and errors.
 
-**Status:** all 7 phases built, including a Next.js web UI with logins and an MCP server
-for the tools. The offline test suite passes. The evals have **not** been run against real models yet, so the results
+**Status:** phases 1-7 built, including a Next.js web UI with logins and an MCP server
+for the tools. Phase 8 (advanced AI features) is in progress: see [What I tried](#what-i-tried). The offline test suite passes. The evals have **not** been run against real models yet, so the results
 table below is still empty, on purpose.
 
 ![Customer chat: an order card, a cited policy answer, and a refund waiting for approval](docs/screenshots/chat-refund-waiting.png)
@@ -388,6 +388,51 @@ Not worth it when:
 - **You'd expose something dangerous.** Every MCP host can call every listed tool, so
   anything risky (like approving refunds) must not be a tool at all.
 
+### Phase 8: advanced AI features
+
+Each feature is behind a setting, so "before" and "after" run from the same code. A feature
+stays only if the eval numbers justify it; the numbers are reported either way in
+[What I tried](#what-i-tried).
+
+#### 1. Hybrid search and reranking
+
+- **Full-text search:** a generated `tsvector` column with a GIN index on `chunks`. A
+  customer's sentence becomes an OR of its words (requiring all of them would match almost
+  nothing), ranked with `ts_rank_cd`.
+- **Hybrid:** the top 20 from vector search and the top 20 from full-text search are merged
+  with Reciprocal Rank Fusion (score = sum of 1 / (60 + rank)), which needs no tuning of
+  two different score scales.
+- **Reranking:** a local cross-encoder (`Xenova/ms-marco-MiniLM-L-6-v2` through
+  [fastembed](https://github.com/qdrant/fastembed): ONNX Runtime, no PyTorch, 80 MB,
+  Apache-2.0) reads the question with each fused candidate and reorders them; the top 4
+  become the sources.
+- **The "I don't know" threshold is unchanged:** every chunk keeps its cosine similarity,
+  and the gate (and the router) now use the best similarity among the results instead of
+  the first one, which is the same in vector mode.
+- **Switch:** `RETRIEVAL_MODE=vector|hybrid|hybrid_rerank` (default `vector` until the
+  evals say otherwise).
+
+```bash
+.venv/bin/pip install -e ".[rerank]"          # only for hybrid_rerank
+.venv/bin/python -m evals.retrieval           # all three modes on the 33 cases with expected chunks
+.venv/bin/python -m evals.run --retrieval hybrid_rerank --no-judge   # full eval with the winner
+.venv/bin/pytest -m rerank                    # the real cross-encoder (downloads the model)
+```
+
+`evals.retrieval` needs only the embedding model, no LLM, so it takes minutes. It writes
+`evals/results/retrieval/<timestamp>.json` with hit@4, recall@4, MRR, search latency and
+cost per mode, and lists the cases each mode ranked differently. With 33 cases, one case
+is about 3 points of hit rate, so small differences are noise.
+
+#### 2. Evals in CI
+
+Not built yet.
+
+#### 3. Prompt caching
+
+Not built yet. It is an Anthropic API feature, and no API key was available, so it will be
+built and tested but **not measured**.
+
 ## Running the evals
 
 ```bash
@@ -421,6 +466,17 @@ Only numbers produced by `evals.run` go here. None yet.
 | 4 | agent, routing off | | | | | | | | |
 | 5 | agent, routing on | | | | | | | | |
 | 7 | agent, tools over MCP | | | | | | | | |
+
+## What I tried
+
+Only measured numbers go here. "Not measured" means exactly that.
+
+| Feature | Result | Kept or removed | Why |
+|---|---|---|---|
+| Hybrid search (vector + full-text, RRF) | Not measured yet | Pending | Waiting for `evals.retrieval` with the real embedding model |
+| Reranking (local cross-encoder) | Not measured yet | Pending | Waiting for `evals.retrieval` with the real embedding model |
+| Evals in CI | Not built yet | | |
+| Prompt caching (Anthropic) | Not measured: no API key | | |
 
 ## Tests
 

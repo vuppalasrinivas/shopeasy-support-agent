@@ -66,6 +66,13 @@ class Settings(BaseSettings):
     # Scores are not comparable across embedding models: recalibrate after switching.
     # Uncalibrated guess for now; Phase 2 evals will tune it.
     min_similarity: float = 0.25
+    # Phase 8. vector = embeddings only; hybrid = vector + Postgres full-text search, fused
+    # with Reciprocal Rank Fusion; hybrid_rerank = hybrid, then a local cross-encoder
+    # reorders the candidates (needs `pip install -e ".[rerank]"`).
+    retrieval_mode: Literal["vector", "hybrid", "hybrid_rerank"] = "vector"
+    retrieval_candidates: int = 20  # how many each search returns before fusing / reranking
+    rrf_k: int = 60  # the usual RRF constant: higher = top ranks matter less
+    reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"  # fastembed, 80 MB, Apache-2.0
 
     # --- Agent (Phase 4) ---
     agent_max_steps: int = 5  # max LLM calls per customer message

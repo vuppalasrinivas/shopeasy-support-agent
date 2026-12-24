@@ -29,7 +29,7 @@ def client(store, settings):
     store.execute("TRUNCATE request_log CASCADE")
     agent = Agent(settings, FakeEmbedder(), MeteredLLM(RuleBasedLLM("scripted-large"), "large", {}),
                   lambda: connect(TEST_DATABASE_URL), small_llm=MeteredLLM(RuleBasedLLM("scripted-small"), "small", {}))
-    agent.retrieve = lambda conn, vec, k: [RetrievedChunk(
+    agent.retrieve = lambda conn, query, vec, k: [RetrievedChunk(
         "refunds#eligibility", "Refund Policy", "Eligibility",
         "Refund Policy - Eligibility\n\nMost items can be refunded within 30 days of delivery.", 0.7)]
     agent.clock = lambda: NOW

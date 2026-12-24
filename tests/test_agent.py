@@ -63,7 +63,7 @@ def make_agent(store, settings):
         llm = ScriptedLLM(turns, labels)
         agent = Agent(settings.model_copy(update=overrides), FakeEmbedder(), llm,
                       lambda: connect(TEST_DATABASE_URL))
-        agent.retrieve = lambda conn, vec, k: CHUNKS
+        agent.retrieve = lambda conn, query, vec, k: CHUNKS
         agent.clock = lambda: NOW
         return agent, llm
     return build
@@ -293,7 +293,7 @@ def build_routed(store, settings, small_turn, large_turn, top=0.71, error=None):
     s = settings.model_copy(update={"routing_enabled": True, "route_min_similarity": 0.6})
     agent = Agent(s, FakeEmbedder(), MeteredLLM(large, "large", {}), lambda: connect(TEST_DATABASE_URL),
                   small_llm=MeteredLLM(small, "small", {}))
-    agent.retrieve = lambda conn, vec, k: [RetrievedChunk("refunds#eligibility", "Refund Policy", "Eligibility",
+    agent.retrieve = lambda conn, query, vec, k: [RetrievedChunk("refunds#eligibility", "Refund Policy", "Eligibility",
                                                           "Most items: 30 days.", top)]
     agent.clock = lambda: NOW
     store.execute("TRUNCATE request_log CASCADE")

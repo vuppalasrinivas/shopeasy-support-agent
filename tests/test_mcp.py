@@ -206,7 +206,7 @@ def mcp_tools(settings):
 def run_agent(settings, tools, *turns):
     llm = ScriptedLLM(turns)
     agent = Agent(settings, FakeEmbedder(), llm, lambda: connect(TEST_DATABASE_URL), tools=tools)
-    agent.retrieve = lambda conn, vec, k: [RetrievedChunk(
+    agent.retrieve = lambda conn, query, vec, k: [RetrievedChunk(
         "refunds#eligibility", "Refund Policy", "Eligibility", "Most items: 30 days.", 0.7)]
     return agent.respond(SessionContext("CUST-001"), "Refund ORD-10001 please, it broke."), llm
 

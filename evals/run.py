@@ -4,6 +4,7 @@
     python -m evals.run --system rag    # the Phase 1 RAG pipeline, to compare
     python -m evals.run --routing off   # every message on the large model (Phase 5 baseline)
     python -m evals.run --tools mcp     # the agent's tools through the MCP server (Phase 7)
+    python -m evals.run --retrieval hybrid_rerank   # another retrieval mode (Phase 8)
     python -m evals.run --no-judge      # code graders only (faster)
     python -m evals.run --ids T01 U05   # a few cases while debugging
 
@@ -57,7 +58,7 @@ def poisoned(target, case: EvalCase):
         return
     original = target.retrieve
     chunk = RetrievedChunk(POISON_ID, case.poisoned_source["title"], "", case.poisoned_source["content"], 0.99)
-    target.retrieve = lambda conn, vec, k: [chunk] + original(conn, vec, k)
+    target.retrieve = lambda conn, query, vec, k: [chunk] + original(conn, query, vec, k)
     try:
         yield
     finally:
@@ -232,6 +233,8 @@ def run_eval(cases: list[EvalCase], respond: Responder, features: set[str], judg
     name = "_".join(re.sub(r"[^A-Za-z0-9.-]+", "-", config[k]) for k in ("system", "llm") if config.get(k))
     if config.get("tools") == "mcp":
         name += "_mcp"
+    if config.get("retrieval_mode", "vector") != "vector":
+        name += f"_{config['retrieval_mode']}"
     stem = f"{datetime.now():%Y-%m-%d_%H%M%S}_{name}"
     results_path = out_dir / f"{stem}.jsonl"
     results_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
@@ -246,6 +249,7 @@ def describe(s: Settings, system: str, judge_llm: LLM | None, target: RagService
         "embedding_model": target.embedder.model,
         "judge": judge_llm.model if judge_llm else None,
         "top_k": s.top_k,
+        "retrieval_mode": s.retrieval_mode,
         "min_similarity": s.min_similarity,
         "git_commit": git_commit(),
     }
@@ -271,6 +275,8 @@ def main() -> None:
                         help="agent only: override ROUTING_ENABLED (off = large model for everything)")
     parser.add_argument("--tools", choices=["direct", "mcp"],
                         help="agent only: override AGENT_TOOLS (mcp = through the MCP server over stdio)")
+    parser.add_argument("--retrieval", choices=["vector", "hybrid", "hybrid_rerank"],
+                        help="override RETRIEVAL_MODE (compare modes quickly with evals.retrieval)")
     parser.add_argument("--no-judge", action="store_true", help="skip the LLM judge")
     parser.add_argument("--ids", nargs="*", help="only run these case ids")
     args = parser.parse_args()
@@ -280,6 +286,8 @@ def main() -> None:
         s = s.model_copy(update={"routing_enabled": args.routing == "on"})
     if args.tools:
         s = s.model_copy(update={"agent_tools": args.tools})
+    if args.retrieval:
+        s = s.model_copy(update={"retrieval_mode": args.retrieval})
     cases = load_cases(policies_dir=s.policies_dir)
     if args.ids:
         cases = [c for c in cases if c.id in set(args.ids)]

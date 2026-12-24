@@ -88,12 +88,12 @@ STOPWORDS = {"have", "long", "what", "when", "does", "with", "your", "this", "th
 
 def keyword_retriever(chunks: list[Chunk]):
     """Word-overlap search over the policy chunks, for the demo server, which has no
-    embedding model. Returns a function with the same shape as app.rag.retrieve.retrieve,
-    except that it receives the question text instead of a vector."""
+    embedding model. Same shape as app.rag.retrieve.make_retriever's search; it ignores
+    the vector and matches words in the question text."""
     def terms(text: str) -> set[str]:
         return {re.sub(r"(ing|s)$", "", w) for w in re.findall(r"[a-z]+", text.lower()) if len(w) > 3} - STOPWORDS
 
-    def retrieve(conn, query_text: str, top_k: int) -> list[RetrievedChunk]:
+    def retrieve(conn, query_text: str, query_vector, top_k: int) -> list[RetrievedChunk]:
         words = terms(query_text)
         scored = []
         for c in chunks:

@@ -10,3 +10,9 @@ CREATE TABLE IF NOT EXISTS chunks (
     embedding_model TEXT NOT NULL,          -- re-embed when the model changes
     embedding       vector({dim}) NOT NULL
 );
+
+-- Phase 8: full-text search for hybrid retrieval. The content already starts with the
+-- document and section title, so it is the only column searched.
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS search_tsv tsvector
+    GENERATED ALWAYS AS (to_tsvector('english', content)) STORED;
+CREATE INDEX IF NOT EXISTS chunks_search_tsv ON chunks USING GIN (search_tsv);

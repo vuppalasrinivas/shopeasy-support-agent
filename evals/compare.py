@@ -48,6 +48,7 @@ def main() -> None:
         s = load_summary(path)
         print(f"{name}: {path.name}\n  routing={s.get('config', {}).get('routing')} "
               f"tools={s.get('config', {}).get('tools', 'direct')} "
+              f"retrieval={s.get('config', {}).get('retrieval_mode', 'vector')} "
               f"usage={s.get('usage')} latency_s={s.get('latency_s')} judge={s.get('judge', {}).get('pass')}")
     print(f"\ncode graders on {result['shared_cases']} shared cases: "
           f"{result['base_pass']} -> {result['new_pass']}")
