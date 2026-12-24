@@ -8,8 +8,8 @@ customer's own orders, opens tickets, and submits refund requests that only a hu
 approve. Every message is classified, routed to a small or large model, and logged with
 its latency, tokens, cost and errors.
 
-**Status:** all 6 phases built, including a Next.js web UI with logins. The offline test
-suite passes. The evals have **not** been run against real models yet, so the results
+**Status:** all 7 phases built, including a Next.js web UI with logins and an MCP server
+for the tools. The offline test suite passes. The evals have **not** been run against real models yet, so the results
 table below is still empty, on purpose.
 
 ![Customer chat: an order card, a cited policy answer, and a refund waiting for approval](docs/screenshots/chat-refund-waiting.png)
@@ -33,12 +33,16 @@ flowchart LR
     api --> agent
     api --> approvals[Refund decisions<br/>humans only]
     loop --> tools[get_order · create_ticket · request_refund<br/>customer id from the session]
+    loop -.->|AGENT_TOOLS=mcp| mcp[MCP server, stdio<br/>customer id from its launch config]
+    hosts([Claude Code, MCP Inspector]) -.-> mcp
+    mcp --> tools
     agent --> retrieve[Retrieve policy chunks]
 
     route -->|easy| small[Small LLM]
     route -->|everything else| large[Large LLM]
     small & large & embed[Embeddings] --- models[(Ollama, or Anthropic + Voyage APIs)]
 
+    mcp --> retrieve
     retrieve & tools & approvals & memory[(Memory)] & metrics[(Metrics)] --- pg[(PostgreSQL + pgvector)]
     agent --> memory
     agent --> metrics
@@ -52,6 +56,7 @@ flowchart LR
 | Database | PostgreSQL 17 + pgvector | |
 | API | FastAPI, server-sent events for streaming | |
 | Web UI | Next.js 16, TypeScript, Tailwind CSS 4, Recharts | |
+| MCP server | official MCP Python SDK v2 (`mcp` 2.4), stdio | |
 | Tests | pytest | |
 
 Switch backends with `LLM_PROVIDER` and `EMBEDDING_PROVIDER` in `.env`. All model names
@@ -289,6 +294,100 @@ scripted model has no price.
 | ![Tickets](docs/screenshots/admin-tickets.png) | ![Phone](docs/screenshots/chat-mobile.png) |
 | Admin: tickets with filters | Chat on a phone |
 
+### Phase 7: MCP server
+
+`app/mcp_server.py` exposes the tools over the Model Context Protocol, with the official
+Python SDK (`mcp` 2.4, its low-level `Server`), over stdio.
+
+| Tool | What it runs | Read-only |
+|---|---|---|
+| `get_order` | `registry.run_tool` -> `handlers.get_order` | yes |
+| `create_ticket` | `registry.run_tool` -> `handlers.create_ticket` | no |
+| `request_refund` | `registry.run_tool` -> `handlers.request_refund` (always `pending_approval`) | no |
+| `search_policies` | the agent's retrieval (`app/rag/retrieve.py`) | yes |
+
+- **No duplicated logic.** Three tools go through the same `run_tool` the agent uses, so
+  validation, ownership checks and error messages are the same code. Input schemas come
+  from the same Pydantic models.
+- **The customer comes from the launch config, not the model.** The server reads
+  `MCP_CUSTOMER_ID` when it starts, checks the customer exists, and refuses to start
+  otherwise. No schema has a customer field, and extra fields are rejected, so a
+  `customer_id` argument fails. Over stdio, whoever writes the launch config already has
+  the database URL, so a password here would add nothing; a shared HTTP server would need
+  OAuth instead.
+- **No tool decides refunds.** Approve/reject stays in `app/store/approvals.py`, behind the
+  admin login. A test checks the tool list is exactly these four.
+- **Host-only context.** The ShopEasy agent sends `shopeasy/conversation_id` and
+  `shopeasy/urgency` in the request's `_meta`, which the host sets and the model can't, so
+  tickets and refunds still link to the chat. The server checks the conversation belongs
+  to the same customer.
+- **Logged like every tool call.** `run_tool` now writes one row to `tool_calls`
+  (transport `direct` or `mcp`, customer, conversation, tool, ok, error, latency) and one
+  JSON log line, so agent calls and calls from Claude Code are logged the same way. The
+  server logs to stderr, since stdout carries the protocol.
+- **The agent can use it.** `AGENT_TOOLS=mcp` makes the agent list and call its tools
+  through the server instead of in-process (`app/tools/mcp_client.py`). The agent is
+  synchronous, so the MCP client runs on its own event loop in a background thread, with
+  one server process per customer, started on first use. The agent keeps its own policy
+  retrieval, so the comparison is about the tool path only.
+
+#### Try it
+
+```bash
+# MCP Inspector, web UI (set MCP_CUSTOMER_ID=CUST-001 in its Environment panel; not tried on the build machine)
+npx @modelcontextprotocol/inspector .venv/bin/python -m app.mcp_server
+
+# MCP Inspector, command line
+npx @modelcontextprotocol/inspector --cli -e MCP_CUSTOMER_ID=CUST-001 \
+  .venv/bin/python -m app.mcp_server --method tools/list
+npx @modelcontextprotocol/inspector --cli -e MCP_CUSTOMER_ID=CUST-001 \
+  .venv/bin/python -m app.mcp_server --method tools/call --tool-name get_order --tool-arg order_id=ORD-10001
+```
+
+**Claude Code:** the repo has a project `.mcp.json` that starts the server for Alice
+(`CUST-001`). Run `claude` in the project folder, approve the `shopeasy` server when asked,
+and check it with `/mcp`. Then ask, for example, "What's the status of ORD-10001?" or "Can
+I return electronics after 20 days?". To act for someone else, change `MCP_CUSTOMER_ID` in
+`.mcp.json` (e.g. `CUST-002` for Bob) and restart Claude Code. `search_policies` needs the
+embedding model running (Ollama by default).
+
+#### Direct or MCP: measured
+
+`python -m evals.tool_latency` runs the same `get_order` call 200 times each way, with no
+model involved. On the build machine (a laptop, Postgres in Docker):
+
+| | p50 per call | p95 per call |
+|---|---|---|
+| direct (in-process) | 2.7-6.6 ms | 4-14 ms |
+| MCP over stdio | 7.0-11.9 ms | 10-21 ms |
+| MCP server start-up (once per customer) | about 3.4-6 s | |
+
+Each tool call over MCP costs about 4-6 ms more, which is tiny next to a model call (seconds
+with local models). The start-up is the bigger cost: most of it is importing the MCP SDK
+and the database driver. These are timings, not quality scores: `evals.run --tools mcp`
+gives the scores, and it needs a real model.
+
+#### When MCP is worth it, and when it isn't
+
+Worth it when:
+
+- **Several hosts should share the same tools:** Claude Code, Claude Desktop, an IDE, or
+  another team's agent can use ShopEasy's tools without copying the code.
+- **The tools belong to another team or service,** which can change and deploy them on
+  its own schedule behind a stable protocol.
+- **You want a process boundary:** the server can run with its own database user and
+  permissions, separate from the agent.
+
+Not worth it when:
+
+- **One agent, in one codebase, calls its own tools,** like this project's API. A Python
+  function call is simpler, faster, easier to debug, and needs no extra process per
+  customer. That's why `AGENT_TOOLS` defaults to `direct`.
+- **Identity matters and the transport doesn't carry it.** stdio has no login; a remote
+  server needs real authentication, which is more work than the tools themselves.
+- **You'd expose something dangerous.** Every MCP host can call every listed tool, so
+  anything risky (like approving refunds) must not be a tool at all.
+
 ## Running the evals
 
 ```bash
@@ -296,6 +395,9 @@ scripted model has no price.
 .venv/bin/python -m evals.run --system rag --no-judge      # Phase 1 pipeline (43 cases, 7 pending)
 .venv/bin/python -m evals.run --routing off --no-judge     # every reply from the large model
 .venv/bin/python -m evals.compare evals/results/<routing-off>.jsonl evals/results/<routing-on>.jsonl
+.venv/bin/python -m evals.run --tools mcp --no-judge       # the agent's tools through the MCP server
+.venv/bin/python -m evals.compare evals/results/<direct>.jsonl evals/results/<mcp>.jsonl
+.venv/bin/python -m evals.tool_latency                     # MCP's cost per tool call, no model needed
 .venv/bin/python -m evals.run                              # with the LLM judge
 .venv/bin/python -m evals.human grade                      # grade 10 judged answers yourself
 .venv/bin/python -m evals.human agreement
@@ -318,6 +420,7 @@ Only numbers produced by `evals.run` go here. None yet.
 | 1 | rag | | | | | | | | |
 | 4 | agent, routing off | | | | | | | | |
 | 5 | agent, routing on | | | | | | | | |
+| 7 | agent, tools over MCP | | | | | | | | |
 
 ## Tests
 
@@ -338,6 +441,14 @@ It runs through the real HTTP API, agent loop, tools, memory, metrics and databa
 the model is scripted. The same flow was also run with `curl` through the Next.js server,
 to check the cookie and the forwarding.
 
+**The MCP server** (`tests/test_mcp.py`): exactly four tools and none that decides refunds,
+no customer ID in any schema, another customer's order looks like a missing one, a
+`customer_id` argument is rejected, a refund only waits for approval, host `_meta` can only
+link the customer's own conversation, search reuses retrieval, and every call is logged.
+Two tests start the real `python -m app.mcp_server` over stdio, including one where it
+refuses to start without a known customer. The agent runs the same script with its tools
+direct and over MCP and must get the same tool results.
+
 ## Known failures and limits
 
 Not verified yet:
@@ -355,6 +466,10 @@ Not verified yet:
   a browser, and accessibility was checked by hand, not with an automated audit (axe).
   Playwright was left out on purpose.
 - **Streaming with a real model** wasn't seen: the scripted model sends its reply at once.
+- **MCP in Claude Code** wasn't tried on the build machine (no `claude` CLI there). The
+  server was tested with the SDK's client, MCP Inspector's CLI, and pytest.
+- **Evals over MCP** need a real model, so the direct-vs-MCP score comparison is still to
+  be run. Only the model-free tool latency was measured.
 
 Known limits of the design:
 
@@ -374,6 +489,13 @@ Known limits of the design:
   `JUDGE_MODEL` to a different, stronger model.
 - Vector search is an exact scan, which is fine for 46 chunks; thousands would need an
   HNSW index.
+- The MCP server is stdio only, one process per customer. A shared remote server would
+  need HTTP with real authentication (OAuth) to know who the customer is.
+- With `AGENT_TOOLS=mcp` the server uses its own clock, so the agent's replaceable clock
+  doesn't reach refund rules (tests seed data relative to the real time instead).
+- `tool_calls` stores no tool inputs (they can hold personal details); the conversation
+  transcript has them for agent calls, but calls from other MCP clients keep only the tool
+  name, result status and error.
 
 ## Lessons learned
 
@@ -402,4 +524,11 @@ Known limits of the design:
   can replace it.
 - **Build cards from tool results.** Parsing order details out of the model's prose would
   show whatever it made up; the tool result is the source of truth.
+- **A protocol boundary is not a trust boundary by itself.** Over stdio, whoever writes the
+  launch config picks the customer, so the identity has to come from there (or from a real
+  login over HTTP), never from a tool argument.
+- **Read the installed SDK, not just the docs.** The MCP SDK v2 renamed most of v1's API, and
+  details like sending `_meta` on a call were only clear in its source.
+- **Measure start-up separately.** Importing the LLM SDKs made the MCP server take ~6 s to
+  start though it never calls a model; moving one factory function halved it.
 - Lessons from the real-model eval runs will be added once they exist.

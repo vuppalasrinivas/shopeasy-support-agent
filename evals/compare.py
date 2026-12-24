@@ -1,4 +1,5 @@
-"""Compare two eval runs case by case, e.g. routing off (baseline) vs routing on.
+"""Compare two eval runs case by case, e.g. routing off (baseline) vs routing on, or the
+agent's tools direct (baseline) vs through MCP.
 
     python -m evals.compare evals/results/<baseline>.jsonl evals/results/<new>.jsonl
 
@@ -46,6 +47,7 @@ def main() -> None:
     for name, path in (("base", args.base), ("new", args.new)):
         s = load_summary(path)
         print(f"{name}: {path.name}\n  routing={s.get('config', {}).get('routing')} "
+              f"tools={s.get('config', {}).get('tools', 'direct')} "
               f"usage={s.get('usage')} latency_s={s.get('latency_s')} judge={s.get('judge', {}).get('pass')}")
     print(f"\ncode graders on {result['shared_cases']} shared cases: "
           f"{result['base_pass']} -> {result['new_pass']}")

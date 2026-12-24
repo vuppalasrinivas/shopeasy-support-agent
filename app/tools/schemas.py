@@ -53,3 +53,8 @@ class RequestRefundInput(ToolInput):
     amount_cents: int | None = Field(
         default=None, gt=0, description="Partial refund in cents. Omit to refund the item total."
     )
+
+
+class SearchPoliciesInput(ToolInput):
+    query: str = Field(min_length=3, max_length=500,
+                       description="What to look up, e.g. 'return window for electronics'")

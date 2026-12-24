@@ -141,3 +141,17 @@ ALTER TABLE refund_requests ADD COLUMN IF NOT EXISTS conversation_id TEXT REFERE
 -- Links each logged request to the customer message it answered (the conversation view).
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS message_id BIGINT;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS route_reason TEXT;
+
+-- Phase 7: every tool call, whether the agent ran it directly or any client called it over
+-- MCP. Inputs are not stored (they can hold personal details); the conversation has them.
+CREATE TABLE IF NOT EXISTS tool_calls (
+    id              BIGSERIAL PRIMARY KEY,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    transport       TEXT NOT NULL CHECK (transport IN ('direct', 'mcp')),
+    customer_id     TEXT NOT NULL,
+    conversation_id TEXT,                                 -- no FK: a log outlives reseeds
+    tool            TEXT NOT NULL,
+    ok              BOOLEAN NOT NULL,
+    error           TEXT,
+    latency_ms      INTEGER NOT NULL
+);

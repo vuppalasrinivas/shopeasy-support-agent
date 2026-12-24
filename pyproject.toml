@@ -1,7 +1,7 @@
 [project]
 name = "shopeasy-support-agent"
 version = "0.1.0"
-requires-python = ">=3.10"
+requires-python = ">=3.11"  # the MCP SDK v2 needs 3.11+
 dependencies = [
     "anthropic>=2.25",
     "httpx>=0.29",
@@ -11,6 +11,7 @@ dependencies = [
     "pgvector>=0.5",
     "pydantic-settings>=2.16",
     "numpy>=2.0",
+    "mcp>=2.4,<3",  # Phase 7: the MCP server and client (v2 API: mcp.server.Server, mcp.Client)
 ]
 
 [project.optional-dependencies]

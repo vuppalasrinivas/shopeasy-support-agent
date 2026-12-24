@@ -94,6 +94,14 @@ class Settings(BaseSettings):
     session_ttl_hours: int = 8
     evals_results_dir: Path = PROJECT_ROOT / "evals" / "results"  # read by the admin Evals page
 
+    # --- MCP (Phase 7) ---
+    # How the agent runs its tools: in-process, or through the MCP server over stdio
+    # (one server process per customer, started on first use).
+    agent_tools: Literal["direct", "mcp"] = "direct"
+    # The customer an MCP server process acts for. Set in its launch config (e.g. .mcp.json),
+    # never by the model.
+    mcp_customer_id: str | None = None
+
 
 @lru_cache
 def get_settings() -> Settings:

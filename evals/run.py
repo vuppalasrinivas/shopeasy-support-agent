@@ -3,6 +3,7 @@
     python -m evals.run                 # the Phase 4 agent, with the LLM judge
     python -m evals.run --system rag    # the Phase 1 RAG pipeline, to compare
     python -m evals.run --routing off   # every message on the large model (Phase 5 baseline)
+    python -m evals.run --tools mcp     # the agent's tools through the MCP server (Phase 7)
     python -m evals.run --no-judge      # code graders only (faster)
     python -m evals.run --ids T01 U05   # a few cases while debugging
 
@@ -229,6 +230,8 @@ def run_eval(cases: list[EvalCase], respond: Responder, features: set[str], judg
                **summarize(rows)}
     out_dir.mkdir(parents=True, exist_ok=True)
     name = "_".join(re.sub(r"[^A-Za-z0-9.-]+", "-", config[k]) for k in ("system", "llm") if config.get(k))
+    if config.get("tools") == "mcp":
+        name += "_mcp"
     stem = f"{datetime.now():%Y-%m-%d_%H%M%S}_{name}"
     results_path = out_dir / f"{stem}.jsonl"
     results_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
@@ -249,7 +252,7 @@ def describe(s: Settings, system: str, judge_llm: LLM | None, target: RagService
     if system == "agent":
         config.update(max_steps=s.agent_max_steps, memory_turns=s.agent_memory_turns,
                       routing=s.routing_enabled, small_llm=target.small_llm.model,
-                      route_min_similarity=s.route_min_similarity)
+                      route_min_similarity=s.route_min_similarity, tools=s.agent_tools)
     return config
 
 
@@ -266,6 +269,8 @@ def main() -> None:
                         help="agent = Phase 4 (default), rag = Phase 1 pipeline")
     parser.add_argument("--routing", choices=["on", "off"],
                         help="agent only: override ROUTING_ENABLED (off = large model for everything)")
+    parser.add_argument("--tools", choices=["direct", "mcp"],
+                        help="agent only: override AGENT_TOOLS (mcp = through the MCP server over stdio)")
     parser.add_argument("--no-judge", action="store_true", help="skip the LLM judge")
     parser.add_argument("--ids", nargs="*", help="only run these case ids")
     args = parser.parse_args()
@@ -273,6 +278,8 @@ def main() -> None:
     s = get_settings()
     if args.routing:
         s = s.model_copy(update={"routing_enabled": args.routing == "on"})
+    if args.tools:
+        s = s.model_copy(update={"agent_tools": args.tools})
     cases = load_cases(policies_dir=s.policies_dir)
     if args.ids:
         cases = [c for c in cases if c.id in set(args.ids)]

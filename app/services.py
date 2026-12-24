@@ -2,24 +2,15 @@
 
 from functools import lru_cache
 
-import httpx
-
 from app.agent.loop import Agent
 from app.config import Settings, get_settings
 from app.db import connect
 from app.llm import LLM, AnthropicLLM, OllamaLLM
 from app.metrics import MeteredLLM
 from app.rag.answer import RagService
-from app.rag.embeddings import Embedder, OllamaEmbedder, VoyageEmbedder
-
-
-def make_embedder(s: Settings) -> Embedder:
-    if s.embedding_provider == "voyage":
-        return VoyageEmbedder(s.voyage_model, s.embedding_dim, s.voyage_api_key, s.voyage_url,
-                              httpx.Client(timeout=60))
-    return OllamaEmbedder(s.ollama_embedding_model, s.embedding_dim,
-                          s.ollama_query_prefix, s.ollama_document_prefix,
-                          httpx.Client(base_url=s.ollama_url, timeout=s.ollama_timeout_s))
+from app.rag.embeddings import make_embedder  # noqa: F401  (re-exported for callers)
+from app.tools.mcp_client import McpTools
+from app.tools.registry import DirectTools
 
 
 def make_llm(s: Settings) -> LLM:
@@ -55,7 +46,8 @@ def get_rag_service() -> RagService:
 def make_agent(s: Settings) -> Agent:
     return Agent(s, make_embedder(s), MeteredLLM(make_llm(s), "large", s.model_prices),
                  lambda: connect(s.database_url),
-                 small_llm=MeteredLLM(make_small_llm(s), "small", s.model_prices))
+                 small_llm=MeteredLLM(make_small_llm(s), "small", s.model_prices),
+                 tools=McpTools(s) if s.agent_tools == "mcp" else DirectTools())
 
 
 @lru_cache

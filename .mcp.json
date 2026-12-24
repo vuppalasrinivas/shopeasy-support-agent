@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "shopeasy": {
+      "command": "sh",
+      "args": ["-c", "exec \"$CLAUDE_PROJECT_DIR/.venv/bin/python\" -m app.mcp_server"],
+      "env": {
+        "MCP_CUSTOMER_ID": "CUST-001"
+      }
+    }
+  }
+}

@@ -8,6 +8,8 @@ from typing import Protocol
 
 import httpx
 
+from app.config import Settings
+
 
 class Embedder(Protocol):
     model: str  # stored with each vector, so a model change triggers re-embedding
@@ -90,3 +92,14 @@ class VoyageEmbedder:
 
     def embed_query(self, text: str) -> list[float]:
         return self._embed([text], "query")[0]
+
+
+def make_embedder(s: Settings) -> Embedder:
+    """The configured backend. Lives here, not in app/services.py, so the MCP server can
+    build one without importing the LLM clients (which would slow its start-up)."""
+    if s.embedding_provider == "voyage":
+        return VoyageEmbedder(s.voyage_model, s.embedding_dim, s.voyage_api_key, s.voyage_url,
+                              httpx.Client(timeout=60))
+    return OllamaEmbedder(s.ollama_embedding_model, s.embedding_dim,
+                          s.ollama_query_prefix, s.ollama_document_prefix,
+                          httpx.Client(base_url=s.ollama_url, timeout=s.ollama_timeout_s))

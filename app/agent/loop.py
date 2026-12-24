@@ -27,6 +27,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from typing import Protocol
 
 import psycopg
 
@@ -39,7 +40,7 @@ from app.llm import LLM, assistant_message
 from app.rag.answer import IDK_MESSAGE, REFUSAL_MESSAGE, Citation, extract_citations, is_idk
 from app.rag.embeddings import Embedder
 from app.rag.retrieve import RetrievedChunk, retrieve
-from app.tools.registry import run_tool, tool_definitions
+from app.tools.registry import DirectTools, ToolResult
 from app.tools.schemas import SessionContext
 
 log = logging.getLogger("shopeasy.agent")
@@ -77,6 +78,15 @@ TOOL_STATUS = {
 EventSink = Callable[[dict], None]
 
 
+class ToolRunner(Protocol):
+    """Where the agent's tools run: in-process (DirectTools) or over MCP (McpTools)."""
+
+    def definitions(self, customer_id: str) -> list[dict]: ...
+
+    def run(self, conn: psycopg.Connection, ctx: SessionContext, name: str, raw_input: dict,
+            now: datetime | None = None) -> ToolResult: ...
+
+
 def _ignore(event: dict) -> None:
     pass
 
@@ -109,7 +119,8 @@ class AgentReply:
 
 class Agent:
     def __init__(self, settings: Settings, embedder: Embedder, llm: LLM,
-                 connect: Callable[[], psycopg.Connection], small_llm: LLM | None = None):
+                 connect: Callable[[], psycopg.Connection], small_llm: LLM | None = None,
+                 tools: ToolRunner | None = None):
         self.settings = settings
         self.embedder = embedder
         self.llm = llm  # large tier
@@ -118,7 +129,7 @@ class Agent:
         self.log_requests = True  # evals turn this off so the admin metrics show real traffic only
         self.retrieve = retrieve  # an attribute so evals can plant a poisoned document
         self.clock = lambda: datetime.now(timezone.utc)  # replaceable in tests
-        self.tools = tool_definitions()
+        self.tools = tools or DirectTools()  # or McpTools (AGENT_TOOLS=mcp)
 
     def respond(self, ctx: SessionContext, message: str, conversation_id: str | None = None,
                 on_event: EventSink | None = None) -> AgentReply:
@@ -193,7 +204,8 @@ class Agent:
         on_text = None if emit is _ignore else (lambda text: emit({"type": "delta", "text": text}))
         for step in range(1, self.settings.agent_max_steps + 1):
             emit({"type": "step"})
-            turn = llm.chat(AGENT_SYSTEM, history + new, self.tools, on_text=on_text)
+            turn = llm.chat(AGENT_SYSTEM, history + new, self.tools.definitions(ctx.customer_id),
+                            on_text=on_text)
             if turn.refused:
                 return AgentReply(REFUSAL_MESSAGE, "refused", "", {}, retrieved=chunks,
                                   tool_calls=trace, steps=step)
@@ -205,7 +217,7 @@ class Agent:
             results = []
             for call in turn.tool_calls:
                 emit({"type": "status", "text": TOOL_STATUS.get(call.name, "Working on it")})
-                result = run_tool(conn, ctx, call.name, call.input, now=self.clock())
+                result = self.tools.run(conn, ctx, call.name, call.input, now=self.clock())
                 trace.append({"name": call.name, "input": call.input, "ok": result.ok,
                               "content": result.content})
                 results.append({
