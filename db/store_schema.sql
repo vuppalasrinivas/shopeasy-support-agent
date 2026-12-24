@@ -76,3 +76,35 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS messages_conversation_idx ON messages (conversation_id, id);
+
+-- Phase 5: one row per customer message, and one per LLM call it made.
+-- Not truncated by `seed`, so metrics survive a store reset.
+CREATE TABLE IF NOT EXISTS request_log (
+    id              BIGSERIAL PRIMARY KEY,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    customer_id     TEXT NOT NULL,
+    conversation_id TEXT,
+    route           TEXT,                               -- small | large
+    model           TEXT,                               -- model that wrote the reply
+    outcome         TEXT,                               -- answered, idk_*, step_limit, refused, error
+    latency_ms      INTEGER NOT NULL,
+    input_tokens    INTEGER NOT NULL,
+    output_tokens   INTEGER NOT NULL,
+    cost_usd        NUMERIC(12, 6),                     -- NULL when a model has no known price
+    error           TEXT
+);
+CREATE INDEX IF NOT EXISTS request_log_created_idx ON request_log (created_at);
+
+CREATE TABLE IF NOT EXISTS llm_calls (
+    id            BIGSERIAL PRIMARY KEY,
+    request_id    BIGINT NOT NULL REFERENCES request_log(id) ON DELETE CASCADE,
+    kind          TEXT NOT NULL,                        -- complete (classifier) | chat (agent step)
+    tier          TEXT NOT NULL,                        -- small | large
+    provider      TEXT NOT NULL,
+    model         TEXT NOT NULL,
+    latency_ms    INTEGER NOT NULL,
+    input_tokens  INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    cost_usd      NUMERIC(12, 6),
+    error         TEXT
+);

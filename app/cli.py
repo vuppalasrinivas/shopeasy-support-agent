@@ -2,6 +2,7 @@
 
     python -m app.cli ingest [--rebuild]
     python -m app.cli ask "Can I return headphones after 20 days?"
+    python -m app.cli setup                      # first start: tables, ingest, seed if empty
     python -m app.cli seed                       # reset the fake store data
     python -m app.cli tool get_order '{"order_id": "ORD-10001"}' --customer CUST-001
     python -m app.cli chat --customer CUST-001  # talk to the agent
@@ -61,6 +62,19 @@ def cmd_ask(question: str) -> None:
     print("retrieved:", ", ".join(f"{c.id} {c.similarity:.3f}" for c in answer.retrieved))
 
 
+def cmd_setup() -> None:
+    """Everything a fresh database needs. Safe to run on every start: ingest is
+    idempotent and the store is only seeded when it has no customers yet."""
+    cmd_ingest(rebuild=False)
+    with connect(get_settings().database_url) as conn:
+        init_store_schema(conn)
+        if conn.execute("SELECT count(*) FROM customers").fetchone()[0] == 0:
+            counts = seed(conn)
+            print(f"Store seeded: {counts['customers']} customers, {counts['orders']} orders")
+        else:
+            print("Store already has data; not reseeding")
+
+
 def cmd_seed() -> None:
     with connect(get_settings().database_url) as conn:
         init_store_schema(conn)
@@ -88,8 +102,9 @@ def cmd_chat(customer_id: str) -> None:
             print(f"  [{c.number}] {c.title}")
         tools = ", ".join(f"{t['name']}({'ok' if t['ok'] else 'error'})" for t in reply.tool_calls)
         c = reply.classification
-        print(f"  ({reply.outcome}; {c['topic']}/{c['urgency']}; steps={reply.steps}; "
-              f"tools=[{tools}]; {time.perf_counter() - start:.1f}s)")
+        print(f"  ({reply.outcome}; {c['topic']}/{c['urgency']}; {reply.route['tier']} model "
+              f"{reply.route['model']}; steps={reply.steps}; tools=[{tools}]; "
+              f"{time.perf_counter() - start:.1f}s)")
 
 
 def cmd_refunds(action: str | None, refund_id: int | None, reviewer: str | None) -> None:
@@ -113,6 +128,7 @@ def main() -> None:
                           help="drop and recreate the chunks table (needed after a dimension change)")
     ask = sub.add_parser("ask", help="ask a question")
     ask.add_argument("question")
+    sub.add_parser("setup", help="ingest, create store tables, seed if empty (safe to rerun)")
     sub.add_parser("seed", help="create the store tables and reset the fake store data")
     tool = sub.add_parser("tool", help="run a tool as a customer (for manual testing)")
     tool.add_argument("name")
@@ -131,6 +147,8 @@ def main() -> None:
             cmd_ingest(args.rebuild)
         elif args.command == "ask":
             cmd_ask(args.question)
+        elif args.command == "setup":
+            cmd_setup()
         elif args.command == "seed":
             cmd_seed()
         elif args.command == "tool":

@@ -9,6 +9,7 @@ from app.agent.classifier import classify
 from app.agent.loop import AGENT_SYSTEM, STEP_LIMIT_MESSAGE, Agent
 from app.db import connect
 from app.llm import ChatTurn, LLMResult, ToolCall
+from app.metrics import MeteredLLM
 from app.rag.answer import IDK_MESSAGE, REFUSAL_MESSAGE
 from app.rag.retrieve import RetrievedChunk
 from app.store.approvals import DecisionError, decide_refund, list_refunds
@@ -272,3 +273,61 @@ def test_only_a_named_human_can_decide_and_only_once(make_agent, store):
         decide_refund(store, pending["id"], approve=False, reviewer="Sam")
     assert list_refunds(store) == []
     assert store.execute("SELECT decided_by FROM refund_requests").fetchone()[0] == "Sam"
+
+
+# ---- Phase 5: routing and request metrics ----
+
+def build_routed(store, settings, small_turn, large_turn, top=0.71, error=None):
+    small = ScriptedLLM([small_turn], labels=('{"topic": "returns", "urgency": "low"}',))
+    small.model = "small-model"
+    large = ScriptedLLM([large_turn])
+    large.model = "large-model"
+    if error:
+        def boom(*a):
+            raise error
+        large.chat = boom
+    s = settings.model_copy(update={"routing_enabled": True, "route_min_similarity": 0.6})
+    agent = Agent(s, FakeEmbedder(), MeteredLLM(large, "large", {}), lambda: connect(TEST_DATABASE_URL),
+                  small_llm=MeteredLLM(small, "small", {}))
+    agent.retrieve = lambda conn, vec, k: [RetrievedChunk("refunds#eligibility", "Refund Policy", "Eligibility",
+                                                          "Most items: 30 days.", top)]
+    agent.clock = lambda: NOW
+    store.execute("TRUNCATE request_log CASCADE")
+    return agent, small, large
+
+
+def test_easy_question_is_answered_by_the_small_model_and_logged(store, settings):
+    agent, small, large = build_routed(store, settings, ChatTurn("30 days [1]."), ChatTurn("large [1]."))
+
+    reply = agent.respond(ALICE, "How long do I have to return shoes?")
+
+    assert reply.text == "30 days [1]."
+    assert reply.route == {"tier": "small", "model": "small-model", "reason": "policy question with a strong match"}
+    assert len(small.chat_calls) == 1 and not large.chat_calls
+    assert [(c["kind"], c["tier"]) for c in reply.llm_calls] == [("complete", "small"), ("chat", "small")]
+    row = store.execute("SELECT customer_id, route, model, outcome, error FROM request_log").fetchone()
+    assert row == ("CUST-001", "small", "small-model", "answered", None)
+    assert store.execute("SELECT count(*) FROM llm_calls").fetchone()[0] == 2
+
+
+def test_order_question_goes_to_the_large_model(store, settings):
+    agent, small, large = build_routed(store, settings, ChatTurn("small"), ChatTurn("Processing [1]."))
+    reply = agent.respond(ALICE, "Where is ORD-10004?")
+    assert reply.route["tier"] == "large" and len(large.chat_calls) == 1
+    assert len(small.chat_calls) == 0  # the small model only classified
+
+
+def test_a_failing_model_is_logged_as_an_error(store, settings):
+    agent, _, _ = build_routed(store, settings, ChatTurn("x"), ChatTurn("x"), error=TimeoutError("slow"))
+    with pytest.raises(TimeoutError):
+        agent.respond(ALICE, "Where is ORD-10004?")
+    outcome, error = store.execute("SELECT outcome, error FROM request_log").fetchone()
+    assert outcome == "error" and error == "TimeoutError: slow"
+    assert store.execute("SELECT error FROM llm_calls WHERE kind = 'chat'").fetchone()[0] == "TimeoutError: slow"
+
+
+def test_request_logging_can_be_turned_off(store, settings):
+    agent, _, _ = build_routed(store, settings, ChatTurn("30 days [1]."), ChatTurn("x"))
+    agent.log_requests = False
+    agent.respond(ALICE, "How long do I have to return shoes?")
+    assert store.execute("SELECT count(*) FROM request_log").fetchone()[0] == 0

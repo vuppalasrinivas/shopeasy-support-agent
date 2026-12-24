@@ -213,3 +213,22 @@ def test_ollama_chat_request_and_tool_calls(settings):
             {"function": {"name": "get_order", "arguments": {"order_id": "ORD-10001"}}}]},
         {"role": "tool", "tool_name": "get_order", "content": '{"status": "delivered"}'},
     ]
+
+
+# ---- token usage (Phase 5) ----
+
+def test_ollama_reports_token_counts(settings):
+    def handler(request):
+        return httpx.Response(200, json={"message": {"content": "x"}, "prompt_eval_count": 812, "eval_count": 37})
+
+    llm = OllamaLLM(settings, ollama_client(handler))
+    assert vars(llm.complete("s", "u").usage) == {"input_tokens": 812, "output_tokens": 37}
+    assert vars(llm.chat("s", [{"role": "user", "content": "hi"}], []).usage) == {"input_tokens": 812,
+                                                                                    "output_tokens": 37}
+
+
+def test_anthropic_reports_token_counts(settings):
+    response = anthropic_response([SimpleNamespace(type="text", text="hi")])
+    response.usage = SimpleNamespace(input_tokens=1200, output_tokens=340)
+    llm = AnthropicLLM(settings, FakeAnthropic(response))
+    assert vars(llm.complete("s", "u").usage) == {"input_tokens": 1200, "output_tokens": 340}

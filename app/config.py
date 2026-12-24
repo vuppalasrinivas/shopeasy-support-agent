@@ -20,7 +20,8 @@ class Settings(BaseSettings):
 
     # --- Ollama (local) ---
     ollama_url: str = "http://localhost:11434"
-    ollama_model: str = "llama3.2:1b"
+    ollama_model: str = "llama3.2:3b"  # large tier: the agent's default model
+    ollama_small_model: str = "llama3.2:1b"  # small tier: classifier and easy questions
     # Only sent when set. Use false for thinking models (e.g. qwen3.5) to keep replies fast;
     # leave unset for models without a thinking mode (e.g. llama3.2).
     ollama_think: bool | None = None
@@ -35,6 +36,7 @@ class Settings(BaseSettings):
     # --- Anthropic ---
     anthropic_api_key: str | None = None
     anthropic_model: str = "claude-opus-5-5"
+    anthropic_small_model: str = "claude-haiku-5-5"
     anthropic_effort: str = "low"  # Opus 5.5 can't disable thinking; effort controls depth
     anthropic_max_tokens: int = 16000  # a ceiling, not a target; thinking counts toward it
     use_refusal_fallback: bool = True  # server-side fallback if a safety classifier declines
@@ -68,6 +70,25 @@ class Settings(BaseSettings):
     # --- Agent (Phase 4) ---
     agent_max_steps: int = 5  # max LLM calls per customer message
     agent_memory_turns: int = 10  # how many previous user turns are sent back to the model
+
+    # --- Production (Phase 5) ---
+    # Easy questions go to the small model (see app/agent/router.py).
+    routing_enabled: bool = True
+    # A question counts as easy only if its best policy match is at least this similar.
+    # Uncalibrated guess; check it against the similarities `app.cli ask` prints.
+    route_min_similarity: float = 0.6
+    # USD per million tokens (input, output), from anthropic.com/pricing in December 2026.
+    # Check before trusting cost numbers. Ollama models are local and cost 0. A model that
+    # is in neither gets no cost (shown as unknown, never guessed).
+    model_prices: dict[str, tuple[float, float]] = {
+        "claude-opus-5-5": (4.00, 20.00),
+        "claude-sonnet-5-5": (2.00, 10.00),
+        "claude-haiku-5-5": (0.10, 0.50),  # up to 100K-token prompts; more costs 5x
+    }
+    # Admin endpoints (refund approvals, metrics) need this in the X-Admin-Token header.
+    # Unset = admin API off.
+    admin_token: str | None = None
+    api_url: str = "http://localhost:8000"  # where the Streamlit UI finds the API
 
 
 @lru_cache

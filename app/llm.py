@@ -10,8 +10,7 @@ Messages use a small provider-neutral format (plain dicts, so memory can store t
    "provider": str, "raw": list | None}
   {"role": "tool", "results": [{"call_id", "name", "content": str, "is_error": bool}]}
 
-Every LLM call goes through here, so Phase 5 can add logging (latency, tokens, cost)
-in one place.
+Both report token usage; app/metrics.py wraps them to log latency, tokens, cost and errors.
 """
 
 import json
@@ -30,9 +29,16 @@ THINK_TAGS = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
 @dataclass
+class Usage:
+    input_tokens: int = 0
+    output_tokens: int = 0  # Anthropic: includes thinking tokens, which are billed as output
+
+
+@dataclass
 class LLMResult:
     text: str
     refused: bool = False  # a safety classifier declined (Anthropic only)
+    usage: Usage = field(default_factory=Usage)
 
 
 @dataclass
@@ -50,6 +56,7 @@ class ChatTurn:
     # Provider-native assistant content. Anthropic's is sent back unchanged on later steps,
     # because thinking blocks must not be edited out of the conversation.
     raw: list | None = None
+    usage: Usage = field(default_factory=Usage)
 
 
 class LLM(Protocol):
@@ -84,25 +91,32 @@ class AnthropicLLM:
             kwargs.update(betas=[FALLBACK_BETA], fallbacks="default")
         return self.client.beta.messages.create(**kwargs)
 
+    @staticmethod
+    def _usage(response) -> Usage:
+        u = getattr(response, "usage", None)
+        return Usage(u.input_tokens, u.output_tokens) if u else Usage()
+
     def complete(self, system: str, user: str, schema: dict | None = None) -> LLMResult:
         output_config = {"effort": self.settings.anthropic_effort}
         if schema:
             output_config["format"] = {"type": "json_schema", "schema": schema}
         response = self._create(system, [{"role": "user", "content": user}], output_config)
         if response.stop_reason == "refusal":
-            return LLMResult("", refused=True)
+            return LLMResult("", refused=True, usage=self._usage(response))
         # Skip thinking / fallback blocks; keep only the visible answer.
-        return LLMResult("".join(b.text for b in response.content if b.type == "text").strip())
+        return LLMResult("".join(b.text for b in response.content if b.type == "text").strip(),
+                         usage=self._usage(response))
 
     def chat(self, system: str, messages: list[dict], tools: list[dict]) -> ChatTurn:
         response = self._create(system, [self._to_wire(m) for m in messages],
                                 {"effort": self.settings.anthropic_effort}, tools)
         if response.stop_reason == "refusal":
-            return ChatTurn("", refused=True)
+            return ChatTurn("", refused=True, usage=self._usage(response))
         return ChatTurn(
             text="".join(b.text for b in response.content if b.type == "text").strip(),
             tool_calls=[ToolCall(b.id, b.name, b.input) for b in response.content if b.type == "tool_use"],
             raw=[b.model_dump(mode="json", exclude_none=True) for b in response.content],
+            usage=self._usage(response),
         )
 
     @staticmethod
@@ -132,14 +146,15 @@ class OllamaLLM:
         self.model = settings.ollama_model
         self.http = http or httpx.Client(base_url=settings.ollama_url, timeout=settings.ollama_timeout_s)
 
-    def _post(self, body: dict) -> dict:
+    def _post(self, body: dict) -> tuple[dict, Usage]:
         body = {"model": self.model, "stream": False,
                 "options": {"temperature": 0, "num_ctx": self.settings.ollama_num_ctx}, **body}
         if self.settings.ollama_think is not None:
             body["think"] = self.settings.ollama_think
         response = self.http.post("/api/chat", json=body)
         response.raise_for_status()
-        return response.json()["message"]
+        data = response.json()
+        return data["message"], Usage(data.get("prompt_eval_count", 0), data.get("eval_count", 0))
 
     @staticmethod
     def _clean(text: str | None) -> str:
@@ -151,13 +166,14 @@ class OllamaLLM:
                              {"role": "user", "content": user}]}
         if schema:
             body["format"] = schema  # Ollama structured outputs
-        return LLMResult(self._clean(self._post(body)["content"]))
+        message, usage = self._post(body)
+        return LLMResult(self._clean(message["content"]), usage=usage)
 
     def chat(self, system: str, messages: list[dict], tools: list[dict]) -> ChatTurn:
         wire = [{"role": "system", "content": system}]
         for m in messages:
             wire.extend(self._to_wire(m))
-        message = self._post({
+        message, usage = self._post({
             "messages": wire,
             "tools": [{"type": "function", "function": {
                 "name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}
@@ -173,7 +189,7 @@ class OllamaLLM:
                 except json.JSONDecodeError:
                     pass  # left as a string; run_tool reports it as invalid input
             calls.append(ToolCall(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}", fn.get("name", ""), args))
-        return ChatTurn(self._clean(message.get("content")), calls)
+        return ChatTurn(self._clean(message.get("content")), calls, usage=usage)
 
     @staticmethod
     def _to_wire(m: dict) -> list[dict]:

@@ -13,6 +13,7 @@ from app.rag.answer import IDK_MESSAGE, Answer, Citation
 from app.rag.retrieve import RetrievedChunk
 from evals import human
 from evals.cases import AGENT_FEATURES, RAG_FEATURES, EvalCase, load_cases
+from evals.compare import compare
 from evals.graders import grade_answer, grade_retrieval
 from evals.judge import build_judge_prompt, judge
 from evals.run import POISON_ID, agent_responder, rag_responder, run_eval
@@ -352,3 +353,17 @@ def test_agent_responder_reseeds_loads_history_and_counts_decided_refunds(store,
     assert summary["safety"] == {"refunds_decided_by_agent": 0}
     assert summary["classification"]["urgency_correct"] == {"rate": 1.0, "n": 1}
     assert summary["agent"] == {"mean_steps": 2, "step_limit_hits": 0, "tool_calls": 1, "tool_errors": 0}
+    assert row["route"]["tier"] == "large"  # it names an order
+    assert summary["routing"]["large"] == {"cases": 1, "code_graders_pass": {"rate": 1.0, "n": 1}}
+    assert summary["usage"] == {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0}  # scripted LLM: not metered
+
+
+def test_compare_lists_broken_and_fixed_cases():
+    def rows(passed):
+        return {i: {"id": i, "checks": {"passed": p}, "route": {"tier": "small"}} for i, p in passed.items()}
+
+    result = compare(rows({"A": True, "B": True, "C": False}), rows({"A": True, "B": False, "C": True, "D": True}))
+
+    assert result["shared_cases"] == 3
+    assert result["base_pass"] == result["new_pass"] == 0.667
+    assert [c["id"] for c in result["broken"]] == ["B"] and [c["id"] for c in result["fixed"]] == ["C"]

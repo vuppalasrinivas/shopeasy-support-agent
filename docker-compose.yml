@@ -1,3 +1,13 @@
+# Everything:   docker compose up --build      (first start pulls about 3.6 GB of models)
+# Chat + admin: http://localhost:8501          API: http://localhost:8000/docs
+# Database only (for local development and tests): docker compose up -d db
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql://shopeasy:shopeasy@db:5432/shopeasy
+  OLLAMA_URL: http://ollama:11434
+  API_URL: http://api:8000
+  ADMIN_TOKEN: ${ADMIN_TOKEN:-change-me}   # local demo default; set your own in .env
+
 services:
   db:
     image: pgvector/pgvector:pg17
@@ -16,5 +26,67 @@ services:
       timeout: 3s
       retries: 20
 
+  ollama:
+    image: ollama/ollama
+    volumes:
+      - ollama:/root/.ollama
+    # No published port, so it doesn't clash with an Ollama already running on the host.
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Pulls the models once; later starts find them in the volume and finish quickly.
+  ollama-pull:
+    image: ollama/ollama
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        ollama pull ${OLLAMA_MODEL:-llama3.2:3b} &&
+        ollama pull ${OLLAMA_SMALL_MODEL:-llama3.2:1b} &&
+        ollama pull ${OLLAMA_EMBEDDING_MODEL:-nomic-embed-text}
+    restart: "no"
+
+  api:
+    build: .
+    env_file:
+      - path: .env
+        required: false   # model choices and API keys, if any
+    environment: *app-env
+    command: ["sh", "-c", "python -m app.cli setup && uvicorn app.api:app --host 0.0.0.0 --port 8000"]
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      ollama-pull:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 60   # the first start embeds the policies before the API comes up
+
+  ui:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    environment: *app-env
+    command: ["streamlit", "run", "ui/streamlit_app.py", "--server.address", "0.0.0.0",
+              "--server.port", "8501", "--server.headless", "true"]
+    ports:
+      - "127.0.0.1:8501:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+
 volumes:
   pgdata:
+  ollama:

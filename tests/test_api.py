@@ -4,10 +4,14 @@ from fastapi.testclient import TestClient
 
 from app.agent.loop import AgentReply
 from app.agent.memory import ConversationNotFound, UnknownCustomer
-from app.api import app
+from app.api import app, get_db
+from app.config import get_settings
 from app.rag.answer import Answer, Citation
 from app.rag.retrieve import RetrievedChunk
 from app.services import get_agent, get_rag_service
+from app.tools.registry import run_tool
+from app.tools.schemas import SessionContext
+from tests.conftest import NOW
 
 
 class StubRag:
@@ -105,3 +109,61 @@ def test_chat_errors(error, status):
     resp = chat_client(StubAgent(error)).post("/chat", json={"message": "hi", "conversation_id": "c"},
                                               headers={"X-Customer-Id": "CUST-001"})
     assert resp.status_code == status
+
+
+def test_chat_returns_route_latency_and_usage():
+    class RoutedAgent(StubAgent):
+        def respond(self, ctx, message, conversation_id=None):
+            reply = super().respond(ctx, message, conversation_id)
+            reply.route = {"tier": "small", "model": "m", "reason": "r"}
+            reply.latency_ms = 1234
+            reply.llm_calls = [{"input_tokens": 10, "output_tokens": 5, "cost_usd": 0.0}]
+            return reply
+
+    body = chat_client(RoutedAgent()).post("/chat", json={"message": "hi"},
+                                           headers={"X-Customer-Id": "CUST-001"}).json()
+    assert body["route"]["tier"] == "small" and body["latency_ms"] == 1234
+    assert body["usage"] == {"input_tokens": 10, "output_tokens": 5, "cost_usd": 0.0}
+
+
+# ---- admin (Phase 5) ----
+
+ADMIN = {"X-Admin-Token": "secret"}
+
+
+@pytest.fixture
+def admin_client(store, settings):
+    run_tool(store, SessionContext("CUST-001"), "request_refund",
+             {"order_id": "ORD-10001", "reason": "Stopped working."}, now=NOW)
+    app.dependency_overrides[get_settings] = lambda: settings.model_copy(update={"admin_token": "secret"})
+    app.dependency_overrides[get_db] = lambda: store
+    return TestClient(app)
+
+
+def test_admin_needs_the_token(admin_client, settings):
+    assert admin_client.get("/admin/refunds").status_code == 401
+    assert admin_client.get("/admin/refunds", headers={"X-Admin-Token": "wrong"}).status_code == 401
+    app.dependency_overrides[get_settings] = lambda: settings  # no ADMIN_TOKEN set
+    assert admin_client.get("/admin/refunds", headers=ADMIN).status_code == 503
+
+
+def test_admin_approves_a_refund_once(admin_client):
+    pending = admin_client.get("/admin/refunds", headers=ADMIN).json()
+    assert [(r["order_id"], r["status"], r["amount"]) for r in pending] == [("ORD-10001", "pending_approval", "79.99")]
+    rid = pending[0]["id"]
+
+    blank = admin_client.post(f"/admin/refunds/{rid}/decision", json={"approve": True, "reviewer": "  "}, headers=ADMIN)
+    assert blank.status_code == 422
+    ok = admin_client.post(f"/admin/refunds/{rid}/decision", json={"approve": True, "reviewer": " Sam "}, headers=ADMIN)
+    assert ok.json() == {"id": rid, "status": "approved", "decided_by": "Sam"}
+    again = admin_client.post(f"/admin/refunds/{rid}/decision", json={"approve": False, "reviewer": "Sam"}, headers=ADMIN)
+    assert again.status_code == 409
+    assert admin_client.get("/admin/refunds", headers=ADMIN).json() == []
+    assert admin_client.get("/admin/refunds", params={"status": ""}, headers=ADMIN).json()[0]["status"] == "approved"
+
+
+def test_admin_metrics(admin_client, store):
+    store.execute("TRUNCATE request_log CASCADE")
+    body = admin_client.get("/admin/metrics", params={"hours": 1}, headers=ADMIN).json()
+    assert body["requests"] == 0 and body["error_rate"] is None
+    assert admin_client.get("/admin/metrics", params={"hours": 0}, headers=ADMIN).status_code == 422

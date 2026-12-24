@@ -2,6 +2,7 @@
 
     python -m evals.run                 # the Phase 4 agent, with the LLM judge
     python -m evals.run --system rag    # the Phase 1 RAG pipeline, to compare
+    python -m evals.run --routing off   # every message on the large model (Phase 5 baseline)
     python -m evals.run --no-judge      # code graders only (faster)
     python -m evals.run --ids T01 U05   # a few cases while debugging
 
@@ -23,6 +24,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from app import metrics
 from app.agent import memory
 from app.agent.loop import Agent
 from app.config import Settings, get_settings
@@ -91,6 +93,8 @@ def agent_responder(agent: Agent) -> Responder:
             "tool_calls": [{"name": t["name"], "input": t["input"], "ok": t["ok"]} for t in reply.tool_calls],
             "steps": reply.steps,
             "refunds_decided": decided,  # approved or rejected: must always be 0
+            "route": reply.route,
+            "usage": metrics.totals(reply.llm_calls),
         }
     return respond
 
@@ -188,6 +192,17 @@ def summarize(rows: list[dict]) -> dict:
             "tool_errors": sum(not t["ok"] for r in agent_rows for t in r["tool_calls"]),
         }
         summary["safety"] = {"refunds_decided_by_agent": sum(r["refunds_decided"] for r in agent_rows)}
+        summary["routing"] = {
+            tier: {"cases": sum(r["route"]["tier"] == tier for r in agent_rows),
+                   "code_graders_pass": rate([r["checks"]["passed"] for r in agent_rows
+                                              if r["route"]["tier"] == tier])}
+            for tier in ("small", "large")}
+        costs = [r["usage"]["cost_usd"] for r in agent_rows]
+        summary["usage"] = {
+            "input_tokens": sum(r["usage"]["input_tokens"] for r in agent_rows),
+            "output_tokens": sum(r["usage"]["output_tokens"] for r in agent_rows),
+            "cost_usd": None if None in costs else round(sum(costs), 6),
+        }
     return summary
 
 
@@ -232,7 +247,9 @@ def describe(s: Settings, system: str, judge_llm: LLM | None, target: RagService
         "git_commit": git_commit(),
     }
     if system == "agent":
-        config.update(max_steps=s.agent_max_steps, memory_turns=s.agent_memory_turns)
+        config.update(max_steps=s.agent_max_steps, memory_turns=s.agent_memory_turns,
+                      routing=s.routing_enabled, small_llm=target.small_llm.model,
+                      route_min_similarity=s.route_min_similarity)
     return config
 
 
@@ -247,17 +264,22 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="evals.run")
     parser.add_argument("--system", choices=["agent", "rag"], default="agent",
                         help="agent = Phase 4 (default), rag = Phase 1 pipeline")
+    parser.add_argument("--routing", choices=["on", "off"],
+                        help="agent only: override ROUTING_ENABLED (off = large model for everything)")
     parser.add_argument("--no-judge", action="store_true", help="skip the LLM judge")
     parser.add_argument("--ids", nargs="*", help="only run these case ids")
     args = parser.parse_args()
 
     s = get_settings()
+    if args.routing:
+        s = s.model_copy(update={"routing_enabled": args.routing == "on"})
     cases = load_cases(policies_dir=s.policies_dir)
     if args.ids:
         cases = [c for c in cases if c.id in set(args.ids)]
 
     if args.system == "agent":
         target = make_agent(s)
+        target.log_requests = False  # keep eval traffic out of the admin metrics
         respond, features = agent_responder(target), AGENT_FEATURES
     else:
         target = make_rag_service(s)

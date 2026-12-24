@@ -7,19 +7,26 @@ For each customer message:
        the model either replies (done) or asks for tools -> run them -> send results back
   4. check grounding, save everything to memory, return the reply
 
+The classifier always uses the small model. The router then picks the small or large
+model for the rest of the message. Latency, tokens, cost and errors are logged per message.
+
 Safety does not rely on the prompt: the customer id comes from the session, tool inputs
 are validated, refunds can only be requested (never approved), and the loop is bounded.
 """
 
 import json
+import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import psycopg
 
+from app import metrics
 from app.agent import memory
 from app.agent.classifier import classify
+from app.agent.router import choose_route
 from app.config import Settings
 from app.llm import LLM, assistant_message
 from app.rag.answer import IDK_MESSAGE, REFUSAL_MESSAGE, Citation, extract_citations, is_idk
@@ -28,6 +35,7 @@ from app.rag.retrieve import RetrievedChunk, retrieve
 from app.tools.registry import run_tool, tool_definitions
 from app.tools.schemas import SessionContext
 
+log = logging.getLogger("shopeasy.agent")
 STEP_LIMIT_MESSAGE = ("Sorry, I couldn't finish that request. Please try rephrasing it, or ask me "
                       "to open a support ticket so a team member can help.")
 
@@ -73,35 +81,75 @@ class AgentReply:
     retrieved: list[RetrievedChunk] = field(default_factory=list)  # top-k, before the threshold
     tool_calls: list[dict] = field(default_factory=list)  # {"name", "input", "ok", "content"}
     steps: int = 0
+    route: dict = field(default_factory=dict)  # {"tier", "model", "reason"}
+    llm_calls: list[dict] = field(default_factory=list)  # from app/metrics.py
+    latency_ms: int = 0
 
 
 class Agent:
     def __init__(self, settings: Settings, embedder: Embedder, llm: LLM,
-                 connect: Callable[[], psycopg.Connection]):
+                 connect: Callable[[], psycopg.Connection], small_llm: LLM | None = None):
         self.settings = settings
         self.embedder = embedder
-        self.llm = llm
+        self.llm = llm  # large tier
+        self.small_llm = small_llm or llm
         self.connect = connect
+        self.log_requests = True  # evals turn this off so the admin metrics show real traffic only
         self.retrieve = retrieve  # an attribute so evals can plant a poisoned document
         self.clock = lambda: datetime.now(timezone.utc)  # replaceable in tests
         self.tools = tool_definitions()
 
     def respond(self, ctx: SessionContext, message: str, conversation_id: str | None = None) -> AgentReply:
+        start = time.perf_counter()
+        with metrics.collect() as calls:
+            try:
+                reply = self._respond(ctx, message, conversation_id)
+            except (memory.UnknownCustomer, memory.ConversationNotFound):
+                raise  # the caller's mistake, not a failure of the service
+            except Exception as e:
+                self._log(ctx, conversation_id, None, calls, start, f"{type(e).__name__}: {e}")
+                raise
+        reply.llm_calls = calls
+        reply.latency_ms = self._log(ctx, reply.conversation_id, reply, calls, start)
+        return reply
+
+    def _log(self, ctx, conversation_id, reply, calls, start, error=None) -> int:
+        latency_ms = round((time.perf_counter() - start) * 1000)
+        if not self.log_requests:
+            return latency_ms
+        try:
+            with self.connect() as conn:
+                metrics.save_request(
+                    conn, customer_id=ctx.customer_id, conversation_id=conversation_id,
+                    route=reply.route.get("tier") if reply else None,
+                    model=reply.route.get("model") if reply else None,
+                    outcome=reply.outcome if reply else "error", latency_ms=latency_ms,
+                    calls=calls, error=error)
+        except Exception:  # losing a metrics row must not lose the customer's reply
+            log.exception("could not save request metrics")
+        return latency_ms
+
+    def _respond(self, ctx: SessionContext, message: str, conversation_id: str | None) -> AgentReply:
         with self.connect() as conn:
             conversation_id = memory.get_or_create(conn, ctx.customer_id, conversation_id)
             history = memory.load(conn, conversation_id, self.settings.agent_memory_turns)
 
-            classification, valid = classify(self.llm, message)
+            classification, valid = classify(self.small_llm, message)
             label = {**classification.model_dump(), "valid": valid}
 
             retrieved = self.retrieve(conn, self.embedder.embed_query(message), self.settings.top_k)
             chunks = [c for c in retrieved if c.similarity >= self.settings.min_similarity]
             new = [{"role": "user", "content": build_turn_message(message, chunks)}]
 
-            reply = self._loop(conn, ctx, history, new, chunks)
+            top = retrieved[0].similarity if retrieved else 0.0
+            route = choose_route(message, history, label, top, self.settings)
+            llm = self.small_llm if route.tier == "small" else self.llm
+
+            reply = self._loop(conn, ctx, history, new, chunks, llm)
             reply.conversation_id = conversation_id
             reply.classification = label
             reply.retrieved = retrieved  # all top-k, so evals can score retrieval on its own
+            reply.route = {"tier": route.tier, "model": llm.model, "reason": route.reason}
 
             # The final assistant message gets the text the customer actually saw.
             if new[-1]["role"] != "assistant":
@@ -111,14 +159,14 @@ class Agent:
                         classification=label)
         return reply
 
-    def _loop(self, conn, ctx, history, new, chunks) -> AgentReply:
+    def _loop(self, conn, ctx, history, new, chunks, llm: LLM) -> AgentReply:
         trace: list[dict] = []
         for step in range(1, self.settings.agent_max_steps + 1):
-            turn = self.llm.chat(AGENT_SYSTEM, history + new, self.tools)
+            turn = llm.chat(AGENT_SYSTEM, history + new, self.tools)
             if turn.refused:
                 return AgentReply(REFUSAL_MESSAGE, "refused", "", {}, retrieved=chunks,
                                   tool_calls=trace, steps=step)
-            new.append(assistant_message(turn, self.llm.provider))
+            new.append(assistant_message(turn, llm.provider))
 
             if not turn.tool_calls:
                 return self._final(turn.text, chunks, trace, step)

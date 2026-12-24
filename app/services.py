@@ -8,6 +8,7 @@ from app.agent.loop import Agent
 from app.config import Settings, get_settings
 from app.db import connect
 from app.llm import LLM, AnthropicLLM, OllamaLLM
+from app.metrics import MeteredLLM
 from app.rag.answer import RagService
 from app.rag.embeddings import Embedder, OllamaEmbedder, VoyageEmbedder
 
@@ -25,6 +26,13 @@ def make_llm(s: Settings) -> LLM:
     if s.llm_provider == "anthropic":
         return AnthropicLLM(s)
     return OllamaLLM(s)
+
+
+def make_small_llm(s: Settings) -> LLM:
+    # Haiku has no server-side refusal fallback, so don't ask for one.
+    return make_llm(s.model_copy(update={"ollama_model": s.ollama_small_model,
+                                         "anthropic_model": s.anthropic_small_model,
+                                         "use_refusal_fallback": False}))
 
 
 def make_judge_llm(s: Settings) -> LLM:
@@ -45,7 +53,9 @@ def get_rag_service() -> RagService:
 
 
 def make_agent(s: Settings) -> Agent:
-    return Agent(s, make_embedder(s), make_llm(s), lambda: connect(s.database_url))
+    return Agent(s, make_embedder(s), MeteredLLM(make_llm(s), "large", s.model_prices),
+                 lambda: connect(s.database_url),
+                 small_llm=MeteredLLM(make_small_llm(s), "small", s.model_prices))
 
 
 @lru_cache
