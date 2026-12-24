@@ -108,3 +108,36 @@ CREATE TABLE IF NOT EXISTS llm_calls (
     cost_usd      NUMERIC(12, 6),
     error         TEXT
 );
+
+-- Phase 6: logins, feedback, and links the admin pages need.
+CREATE TABLE IF NOT EXISTS users (
+    id            BIGSERIAL PRIMARY KEY,
+    email         TEXT NOT NULL UNIQUE,
+    name          TEXT NOT NULL,
+    role          TEXT NOT NULL CHECK (role IN ('customer', 'admin')),
+    customer_id   TEXT REFERENCES customers(id),         -- set for customers only
+    password_hash TEXT NOT NULL,
+    CHECK ((role = 'customer') = (customer_id IS NOT NULL))
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,                          -- sha256 of the token; the token itself is never stored
+    user_id    BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS feedback (
+    message_id  BIGINT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,  -- an assistant reply
+    customer_id TEXT NOT NULL,
+    rating      SMALLINT NOT NULL CHECK (rating IN (-1, 1)),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Set by the agent from the session and the classifier, never by the model.
+ALTER TABLE tickets ADD COLUMN IF NOT EXISTS urgency TEXT;
+ALTER TABLE tickets ADD COLUMN IF NOT EXISTS conversation_id TEXT REFERENCES conversations(id);
+ALTER TABLE refund_requests ADD COLUMN IF NOT EXISTS conversation_id TEXT REFERENCES conversations(id);
+-- Links each logged request to the customer message it answered (the conversation view).
+ALTER TABLE request_log ADD COLUMN IF NOT EXISTS message_id BIGINT;
+ALTER TABLE request_log ADD COLUMN IF NOT EXISTS route_reason TEXT;

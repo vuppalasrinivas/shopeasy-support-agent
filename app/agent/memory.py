@@ -46,17 +46,20 @@ def load(conn: psycopg.Connection, conversation_id: str, max_user_turns: int) ->
 
 
 def save(conn: psycopg.Connection, conversation_id: str, messages: list[dict],
-         displays: dict[int, str] | None = None, classification: dict | None = None) -> None:
-    """Append messages. `displays` maps a message's index to the text shown in the UI."""
+         displays: dict[int, str] | None = None, classification: dict | None = None) -> list[int]:
+    """Append messages and return their ids. `displays` maps a message's index to the text
+    shown in the UI."""
     displays = displays or {}
+    ids = []
     with conn.transaction():
         for i, m in enumerate(messages):
-            conn.execute(
+            ids.append(conn.execute(
                 "INSERT INTO messages (conversation_id, role, content, display, classification) "
-                "VALUES (%s, %s, %s, %s, %s)",
+                "VALUES (%s, %s, %s, %s, %s) RETURNING id",
                 (conversation_id, m["role"], Jsonb(m), displays.get(i),
                  Jsonb(classification) if classification and m["role"] == "user" else None),
-            )
+            ).fetchone()[0])
+    return ids
 
 
 def transcript(conn: psycopg.Connection, conversation_id: str) -> list[dict]:

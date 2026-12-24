@@ -14,6 +14,10 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 @dataclass(frozen=True)
 class SessionContext:
     customer_id: str  # set by the server from the authenticated session, never by the LLM
+    # Set by the agent for the message being handled, so tickets and refund requests link
+    # back to their conversation and carry the classifier's urgency.
+    conversation_id: str | None = None
+    urgency: str | None = None
 
 
 class ToolError(Exception):

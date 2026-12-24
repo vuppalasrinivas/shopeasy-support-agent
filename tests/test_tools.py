@@ -76,8 +76,18 @@ def test_unknown_tool_and_non_object_input(store):
 def test_create_ticket_uses_session_customer(store):
     r = run(store, ALICE, "create_ticket", category="shipping", subject="Order not shipped",
             description="My order ORD-10004 has not shipped yet.", order_id="ORD-10004")
-    assert r.ok and r.content == {"ticket_id": "TKT-000001", "status": "open"}
+    assert r.ok and r.content == {"ticket_id": "TKT-000001", "status": "open", "category": "shipping",
+                                  "subject": "Order not shipped"}
     assert store.execute("SELECT customer_id, order_id FROM tickets").fetchone() == ("CUST-001", "ORD-10004")
+
+
+def test_ticket_and_refund_carry_conversation_and_urgency(store):
+    store.execute("INSERT INTO conversations (id, customer_id) VALUES ('c1', 'CUST-001')")
+    ctx = SessionContext("CUST-001", conversation_id="c1", urgency="high")
+    run(store, ctx, "create_ticket", category="other", subject="Help please", description="Something went wrong.")
+    run_tool(store, ctx, "request_refund", {"order_id": "ORD-10001", "reason": "Stopped working."}, now=NOW)
+    assert store.execute("SELECT urgency, conversation_id FROM tickets").fetchone() == ("high", "c1")
+    assert store.execute("SELECT conversation_id FROM refund_requests").fetchone() == ("c1",)
 
 
 def test_ticket_cannot_reference_another_customers_order(store):

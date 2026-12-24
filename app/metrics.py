@@ -55,8 +55,8 @@ class MeteredLLM:
     def complete(self, system: str, user: str, schema: dict | None = None) -> LLMResult:
         return self._run("complete", lambda: self.inner.complete(system, user, schema))
 
-    def chat(self, system: str, messages: list[dict], tools: list[dict]) -> ChatTurn:
-        return self._run("chat", lambda: self.inner.chat(system, messages, tools))
+    def chat(self, system: str, messages: list[dict], tools: list[dict], on_text=None) -> ChatTurn:
+        return self._run("chat", lambda: self.inner.chat(system, messages, tools, on_text))
 
     def _run(self, kind, call):
         start = time.perf_counter()
@@ -94,15 +94,16 @@ def totals(calls: list[dict]) -> dict:
 
 def save_request(conn: psycopg.Connection, *, customer_id: str, conversation_id: str | None,
                  route: str | None, model: str | None, outcome: str, latency_ms: int,
-                 calls: list[dict], error: str | None = None) -> int:
+                 calls: list[dict], error: str | None = None, message_id: int | None = None,
+                 route_reason: str | None = None) -> int:
     t = totals(calls)
     with conn.transaction():
         request_id = conn.execute(
             "INSERT INTO request_log (customer_id, conversation_id, route, model, outcome, latency_ms, "
-            "input_tokens, output_tokens, cost_usd, error) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
-            "RETURNING id",
+            "input_tokens, output_tokens, cost_usd, error, message_id, route_reason) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
             (customer_id, conversation_id, route, model, outcome, latency_ms,
-             t["input_tokens"], t["output_tokens"], t["cost_usd"], error),
+             t["input_tokens"], t["output_tokens"], t["cost_usd"], error, message_id, route_reason),
         ).fetchone()[0]
         for c in calls:
             conn.execute(
@@ -138,8 +139,14 @@ def summary(conn: psycopg.Connection, hours: int = 24) -> dict:
                   "cost_usd", "error"], r)) for r in conn.execute(
             "SELECT id, created_at, customer_id, route, model, outcome, latency_ms, input_tokens + output_tokens, "
             f"cost_usd::float8, error FROM request_log WHERE {since} ORDER BY id DESC LIMIT 20", (hours,))]
+    up, down = conn.execute(
+        "SELECT count(*) FILTER (WHERE rating = 1), count(*) FILTER (WHERE rating = -1) "
+        f"FROM feedback WHERE {since}", (hours,)).fetchone()
     return {
         "hours": hours,
+        "feedback": {"up": up, "down": down,
+                     "up_rate": round(up / (up + down), 3) if up + down else None},
+        "series": series(conn, hours),
         "requests": requests,
         "errors": errors,
         "error_rate": round(errors / requests, 3) if requests else None,
@@ -151,3 +158,27 @@ def summary(conn: psycopg.Connection, hours: int = 24) -> dict:
         "by_route": by_route,
         "recent": recent,
     }
+
+
+def series(conn: psycopg.Connection, hours: int) -> dict:
+    """Requests, errors, latency, cost and feedback per hour (up to 2 days) or per day."""
+    unit = "hour" if hours <= 48 else "day"
+    params = {"unit": unit, "hours": hours}
+    buckets = ("WITH b AS (SELECT generate_series(date_trunc(%(unit)s, now() - make_interval(hours => %(hours)s)), "
+               "date_trunc(%(unit)s, now()), ('1 ' || %(unit)s)::interval) AS t) ")
+    points = [dict(zip(["t", "requests", "errors", "p50_ms", "p95_ms", "cost_usd"], r)) for r in conn.execute(
+        buckets + "SELECT b.t, count(r.id), count(r.id) FILTER (WHERE r.error IS NOT NULL), "
+        "percentile_cont(0.5) WITHIN GROUP (ORDER BY r.latency_ms), "
+        "percentile_cont(0.95) WITHIN GROUP (ORDER BY r.latency_ms), coalesce(sum(r.cost_usd), 0)::float8 "
+        "FROM b LEFT JOIN request_log r ON date_trunc(%(unit)s, r.created_at) = b.t "
+        "AND r.created_at > now() - make_interval(hours => %(hours)s) GROUP BY b.t ORDER BY b.t", params)]
+    votes = {r[0]: r[1:] for r in conn.execute(
+        buckets + "SELECT b.t, count(f.message_id) FILTER (WHERE f.rating = 1), "
+        "count(f.message_id) FILTER (WHERE f.rating = -1) FROM b LEFT JOIN feedback f "
+        "ON date_trunc(%(unit)s, f.created_at) = b.t AND f.created_at > now() - make_interval(hours => %(hours)s) "
+        "GROUP BY b.t", params)}
+    for p in points:
+        p["p50_ms"] = round(p["p50_ms"]) if p["p50_ms"] is not None else None
+        p["p95_ms"] = round(p["p95_ms"]) if p["p95_ms"] is not None else None
+        p["thumbs_up"], p["thumbs_down"] = votes.get(p["t"], (0, 0))
+    return {"unit": unit, "points": points}

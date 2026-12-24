@@ -8,17 +8,19 @@ customer's own orders, opens tickets, and submits refund requests that only a hu
 approve. Every message is classified, routed to a small or large model, and logged with
 its latency, tokens, cost and errors.
 
-**Status:** all 5 phases built. The offline test suite passes. The evals have **not** been
-run against real models yet, so the results table below is still empty, on purpose.
+**Status:** all 6 phases built, including a Next.js web UI with logins. The offline test
+suite passes. The evals have **not** been run against real models yet, so the results
+table below is still empty, on purpose.
+
+![Customer chat: an order card, a cited policy answer, and a refund waiting for approval](docs/screenshots/chat-refund-waiting.png)
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    customer([Customer]) --> chat[Streamlit chat :8501]
-    staff([Support staff]) --> admin[Streamlit admin]
-    chat -->|X-Customer-Id| api[FastAPI :8000]
-    admin -->|X-Admin-Token| api
+    customer([Customer]) --> web[Next.js web UI :3000<br/>session in an httpOnly cookie]
+    staff([Admin]) --> web
+    web -->|Bearer session token<br/>server to server| api[FastAPI<br/>checks role + customer on every request]
 
     subgraph agent [Agent loop, max 5 LLM calls per message]
         classify[Classify topic + urgency<br/>small model, validated JSON]
@@ -48,7 +50,8 @@ flowchart LR
 | Small LLM (classifier, easy questions) | Ollama `llama3.2:1b` | Anthropic `claude-haiku-5-5` |
 | Embeddings | Ollama `nomic-embed-text` (768 dims) | Voyage AI `voyage-4` (1024 dims) |
 | Database | PostgreSQL 17 + pgvector | |
-| API / UI | FastAPI / Streamlit | |
+| API | FastAPI, server-sent events for streaming | |
+| Web UI | Next.js 16, TypeScript, Tailwind CSS 4, Recharts | |
 | Tests | pytest | |
 
 Switch backends with `LLM_PROVIDER` and `EMBEDDING_PROVIDER` in `.env`. All model names
@@ -64,27 +67,36 @@ question-to-policy retrieval. Voyage is the hosted option when there's a key.
 Needs Docker with Compose 2.24 or later.
 
 ```bash
-cp .env.example .env          # optional: change ADMIN_TOKEN, models, or add API keys
+cp .env.example .env          # optional: change demo passwords, models, or add API keys
 docker compose up --build
 ```
 
 The first start pulls about 3.6 GB of models into a Docker volume and embeds the policy
 documents. Later starts take seconds.
 
-- Chat and admin pages: http://localhost:8501 (admin token: `ADMIN_TOKEN` from `.env`,
-  default `change-me`)
-- API docs: http://localhost:8000/docs
+Open http://localhost:3000 and sign in with a demo account (also listed on the sign-in
+page):
+
+| Account | Email | Password (default) |
+|---|---|---|
+| Admin | `admin@shopeasy.test` | `demo-admin` |
+| Customer Alice | `alice@example.com` | `demo-customer` |
+| Customer Bob | `bob@example.com` | `demo-customer` |
+
+Change the passwords with `DEMO_ADMIN_PASSWORD` / `DEMO_CUSTOMER_PASSWORD` in `.env`, and
+hide the demo list with `SHOW_DEMO_ACCOUNTS=false`.
 
 Services: `db` (Postgres + pgvector), `ollama`, `ollama-pull` (one-time model download),
-`api` (runs `app.cli setup`, then uvicorn), `ui` (Streamlit). The API and UI only listen
-on 127.0.0.1.
+`api` (runs `app.cli setup`, then uvicorn), `web` (Next.js). Only `web` is published, on
+127.0.0.1:3000; the API is reachable only inside the Compose network. The database keeps
+127.0.0.1:5433 for local development and tests.
 
 On a Mac, Ollama inside Docker can't use the GPU, so replies are slower than with the
 Ollama desktop app. For faster local development, use the setup below.
 
 ## Local development
 
-Requires Python 3.10+, Docker, and Ollama.
+Requires Python 3.10+, Node.js 20.9+, Docker, and Ollama.
 
 ```bash
 # 1. Ollama + models (about 3.6 GB)
@@ -94,17 +106,23 @@ ollama pull nomic-embed-text
 
 # 2. Python environment
 python3 -m venv .venv
-.venv/bin/pip install -e ".[dev,ui]"
+.venv/bin/pip install -e ".[dev]"
+(cd frontend && npm install)
 cp .env.example .env
 
-# 3. Postgres + pgvector on localhost:5433, then tables, documents and demo data
+# 3. Postgres + pgvector on localhost:5433, then tables, documents, demo data and logins
 docker compose up -d --wait db
 .venv/bin/python -m app.cli setup
 
 # 4. Run
-.venv/bin/uvicorn app.api:app --reload             # API on :8000
-.venv/bin/streamlit run ui/streamlit_app.py        # UI on :8501
+.venv/bin/uvicorn app.api:app --reload             # API on :8000 (docs at /docs)
+(cd frontend && npm run dev)                       # web UI on http://localhost:3000
 ```
+
+No Ollama? `python -m tests.demo_server` runs the real API with a scripted model instead
+(rule-based replies, word-match retrieval over `data/policies`), so you can click through
+the UI. It resets the demo data in your dev database. Replies are canned: don't judge
+answer quality from it.
 
 Command line, without the UI:
 
@@ -113,7 +131,7 @@ Command line, without the UI:
 .venv/bin/python -m app.cli chat --customer CUST-001                      # the agent
 .venv/bin/python -m app.cli refunds                                       # pending refunds
 .venv/bin/python -m app.cli refunds approve 1 --reviewer sam
-.venv/bin/python -m app.cli seed                                          # reset demo data
+.venv/bin/python -m app.cli seed                                          # reset demo data and logins
 ```
 
 After changing to an embedding model with a different vector size, run
@@ -203,10 +221,73 @@ question ──► embed ("search_query: " prefix; documents use "search_documen
   large model gets anything that names an order (now or earlier in the conversation), the
   order topic, high urgency, a weak policy match, or a failed classification. Everything
   else (policy questions with a strong match) goes to the small model.
-- **Admin page:** approve or reject pending refunds (with your name), and see message
-  count, error rate, p50/p95 latency, tokens and cost by route.
-- **Admin API:** `/admin/refunds`, `/admin/refunds/{id}/decision`, `/admin/metrics`, all
-  behind `X-Admin-Token`. With no `ADMIN_TOKEN` set, they are off.
+- **Admin page:** approve or reject pending refunds, and see message count, error rate,
+  p50/p95 latency, tokens and cost by route. (Phase 6 replaced the Streamlit UI and the
+  shared admin token with the web UI and logins below.)
+
+### Phase 6: web UI
+
+```
+Browser ──► Next.js server ──► FastAPI ──► agent, tools, Postgres
+            (holds the session     (decides: who is this, which customer,
+             in an httpOnly cookie) may they do this?)
+```
+
+- **Logins and permissions, enforced in the API.** `POST /auth/login` checks a scrypt
+  password hash and returns a random session token; only its SHA-256 is stored, with an
+  8-hour expiry. Every other endpoint gets the user from that token: customers can use
+  `/chat` and `/me/*`, the admin `/admin/*`. The customer ID comes from the session, so a
+  `customer_id` in the body or an `X-Customer-Id` header is ignored, and someone else's
+  conversation or message answers 404 like a missing one. Tests try every endpoint with no
+  login, a made-up token, and the wrong role.
+- **The browser never holds a token or API key.** Next.js keeps the token in an httpOnly,
+  SameSite=Lax cookie and forwards `/api/*` calls to FastAPI (only `chat`, `me`, `admin`
+  and `auth/me`). Non-GET requests from another origin are refused. Page redirects for
+  the wrong role are only for convenience: the API is what says no.
+- **Streaming chat.** `POST /chat/stream` sends server-sent events: what the agent is doing
+  ("Looking up your order"), the reply as the model writes it, then one `done` event with
+  the checked reply. The streamed text is a draft: citation and grounding checks run at the
+  end and can replace it with "I don't know".
+- **Citations you can open.** Each `[n]` the API validated becomes a button that opens the
+  source text in an accessible dialog.
+- **Cards from tool results, not from the model's text:** order details, tickets, and
+  refunds with a clear "Waiting for approval" status. The "Your requests" panel refreshes
+  every 15 seconds and when you come back to the tab, so an approval shows up without a
+  reload.
+- **Feedback:** 👍/👎 on each reply, saved per message (`feedback` table), changeable, and
+  only on your own replies.
+- **Admin pages:**
+  - *Approvals:* the refund with the order details and the conversation, then Approve or
+    Reject. The decision is recorded under the admin's name from the session.
+  - *Tickets:* filter by topic, urgency (from the classifier) and status.
+  - *Conversations:* every turn step by step: classifier, sources, route, each LLM call
+    with model, latency, tokens and cost, each tool call with input and result, and the
+    answer with its feedback. Tickets and refunds link back to their conversation.
+  - *Metrics:* requests, error rate, p50/p95 latency, cost and feedback, over time (per
+    hour or day), plus by route and recent errors. Every chart has a table view.
+  - *Evals:* every run in `evals/results/` with its scores, and the failed cases with the
+    check that failed. Only files written by `evals.run` are shown.
+- **States and access:** loading skeletons, empty states, and error banners with Retry
+  on every page. Layouts work from phone width up (tables become cards). Semantic HTML,
+  labels, keyboard focus styles, a skip link, `aria-live` for status updates, and
+  `aria-busy` so screen readers wait for the finished reply.
+
+#### Screenshots
+
+Taken with `frontend/scripts/screenshots.mjs` against `tests.demo_server`, so the replies
+come from the **scripted model**, not a real LLM. Costs show as "unknown" because the
+scripted model has no price.
+
+| | |
+|---|---|
+| ![Sign in](docs/screenshots/login.png) | ![Citation opened](docs/screenshots/chat-citation.png) |
+| Sign in with demo accounts | A citation opens its source text |
+| ![Approvals](docs/screenshots/admin-approvals.png) | ![Customer sees approval](docs/screenshots/chat-approved.png) |
+| Admin: refund with order and conversation | Customer: the refund now shows Approved |
+| ![Conversation steps](docs/screenshots/admin-conversation.png) | ![Metrics](docs/screenshots/admin-metrics.png) |
+| Admin: each LLM and tool call | Admin: metrics over time |
+| ![Tickets](docs/screenshots/admin-tickets.png) | ![Phone](docs/screenshots/chat-mobile.png) |
+| Admin: tickets with filters | Chat on a phone |
 
 ## Running the evals
 
@@ -242,12 +323,20 @@ Only numbers produced by `evals.run` go here. None yet.
 
 ```bash
 .venv/bin/pytest             # offline: unit tests + DB tests (needs `docker compose up -d db`)
+(cd frontend && npm run typecheck && npm run build)   # the web UI type-checks and builds
 .venv/bin/pytest -m ollama   # end to end with local Ollama models
 .venv/bin/pytest -m live     # end to end with Anthropic + Voyage (needs keys)
 ```
 
 The offline suite uses scripted LLMs and a fake embedder, so it checks the plumbing,
 safety rules and graders, not model quality. Model quality is what the evals are for.
+
+**The main flow, end to end** (`tests/test_e2e.py`): Alice asks in the streaming chat for
+a refund, it waits for approval, Bob can't see it, the admin sees it with the order and
+the step-by-step conversation and approves it, and Alice's requests now show it approved.
+It runs through the real HTTP API, agent loop, tools, memory, metrics and database; only
+the model is scripted. The same flow was also run with `curl` through the Next.js server,
+to check the cookie and the forwarding.
 
 ## Known failures and limits
 
@@ -260,13 +349,21 @@ Not verified yet:
   limit. The evals count each of these.
 - **Uncalibrated thresholds:** `MIN_SIMILARITY=0.25` and `ROUTE_MIN_SIMILARITY=0.6` are
   guesses until real similarity scores are checked with `app.cli ask`.
-- **Docker image and Streamlit pages** were not built or opened on the build machine. The
-  Compose file passes `docker compose config`, and the UI's API client has tests.
+- **Docker images** were not built on the build machine (that downloads several GB). The
+  Compose file passes `docker compose config`; the web UI builds with `next build`.
+- **No browser-automation tests.** The end-to-end test drives the HTTP API, not clicks in
+  a browser, and accessibility was checked by hand, not with an automated audit (axe).
+  Playwright was left out on purpose.
+- **Streaming with a real model** wasn't seen: the scripted model sends its reply at once.
 
 Known limits of the design:
 
-- `X-Customer-Id` stands in for real authentication, and the admin token is one shared
-  secret. A real deployment needs login sessions and per-user admin accounts.
+- Demo logins only: no sign-up, password reset, or rate limit on login attempts. One admin
+  role, with no finer permissions.
+- Reloading the chat page starts a new conversation (the old one is kept and visible to
+  the admin, but the customer can't reopen it).
+- If the browser disconnects mid-reply, the agent still finishes and saves the turn; the
+  customer just doesn't see it.
 - With Anthropic's server-side refusal fallback, a reply can come from a different model
   than requested; cost is still priced at the requested model.
 - Prices are a hand-maintained table.
@@ -297,4 +394,12 @@ Known limits of the design:
   until the agent's clock could be replaced.
 - **Unknown cost is not zero.** A missing price shows as unknown, so a dashboard can't
   quietly under-report spend.
+- **Permissions belong in the API, not the UI.** The web UI hides admin pages from
+  customers, but the tests go straight at the API with the wrong role, because that's what
+  an attacker would do.
+- **Streaming and checking pull against each other.** Citations and grounding can only be
+  checked on the full reply, so the streamed text is labelled a draft and the final event
+  can replace it.
+- **Build cards from tool results.** Parsing order details out of the model's prose would
+  show whatever it made up; the tool result is the source of truth.
 - Lessons from the real-model eval runs will be added once they exist.

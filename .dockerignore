@@ -6,3 +6,5 @@
 *.egg-info
 evals/results
 evals/human_grades
+frontend
+docs

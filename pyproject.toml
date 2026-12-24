@@ -15,7 +15,6 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=9.0"]
-ui = ["streamlit>=1.50"]
 
 [build-system]
 requires = ["setuptools>=68"]

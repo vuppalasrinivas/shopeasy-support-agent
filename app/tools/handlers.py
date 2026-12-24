@@ -75,11 +75,12 @@ def create_ticket(conn: psycopg.Connection, ctx: SessionContext, inp: CreateTick
     if inp.order_id:
         _owned_order(conn, ctx, inp.order_id)  # can't attach a ticket to someone else's order
     ticket_id = conn.execute(
-        "INSERT INTO tickets (customer_id, order_id, category, subject, description) "
-        "VALUES (%s, %s, %s, %s, %s) RETURNING id",
-        (ctx.customer_id, inp.order_id, inp.category, inp.subject, inp.description),
+        "INSERT INTO tickets (customer_id, order_id, category, subject, description, urgency, conversation_id) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+        (ctx.customer_id, inp.order_id, inp.category, inp.subject, inp.description, ctx.urgency,
+         ctx.conversation_id),
     ).fetchone()[0]
-    return {"ticket_id": f"TKT-{ticket_id:06d}", "status": "open"}
+    return {"ticket_id": f"TKT-{ticket_id:06d}", "status": "open", "category": inp.category, "subject": inp.subject}
 
 
 def request_refund(conn: psycopg.Connection, ctx: SessionContext, inp: RequestRefundInput,
@@ -109,15 +110,16 @@ def request_refund(conn: psycopg.Connection, ctx: SessionContext, inp: RequestRe
 
     try:
         refund_id = conn.execute(
-            "INSERT INTO refund_requests (order_id, customer_id, amount_cents, reason) "
-            "VALUES (%s, %s, %s, %s) RETURNING id",
-            (inp.order_id, ctx.customer_id, amount, inp.reason),
+            "INSERT INTO refund_requests (order_id, customer_id, amount_cents, reason, conversation_id) "
+            "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+            (inp.order_id, ctx.customer_id, amount, inp.reason, ctx.conversation_id),
         ).fetchone()[0]
     except psycopg.errors.UniqueViolation:
         raise ToolError(f"A refund request for order {inp.order_id} already exists.") from None
 
     return {
         "refund_request_id": f"RFD-{refund_id:06d}",
+        "order_id": inp.order_id,
         "status": "pending_approval",
         "amount": dollars(amount),
         "note": "A ShopEasy team member must approve this refund before any money is returned.",

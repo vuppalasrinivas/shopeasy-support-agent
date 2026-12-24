@@ -1,12 +1,14 @@
 # Everything:   docker compose up --build      (first start pulls about 3.6 GB of models)
-# Chat + admin: http://localhost:8501          API: http://localhost:8000/docs
+# Open:         http://localhost:3000          (demo logins are on the sign-in page)
 # Database only (for local development and tests): docker compose up -d db
+#
+# Only the web UI is published. The browser talks to Next.js, which forwards to the API
+# inside the Compose network; the API, Ollama and the database are not exposed (the
+# database keeps host port 5433 for local development and tests).
 
-x-app-env: &app-env
-  DATABASE_URL: postgresql://shopeasy:shopeasy@db:5432/shopeasy
-  OLLAMA_URL: http://ollama:11434
-  API_URL: http://api:8000
-  ADMIN_TOKEN: ${ADMIN_TOKEN:-change-me}   # local demo default; set your own in .env
+x-demo-logins: &demo-logins
+  DEMO_ADMIN_PASSWORD: ${DEMO_ADMIN_PASSWORD:-demo-admin}         # local demo defaults;
+  DEMO_CUSTOMER_PASSWORD: ${DEMO_CUSTOMER_PASSWORD:-demo-customer} # set your own in .env
 
 services:
   db:
@@ -16,7 +18,7 @@ services:
       POSTGRES_PASSWORD: shopeasy   # local dev only
       POSTGRES_DB: shopeasy
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./db/docker-init:/docker-entrypoint-initdb.d:ro
@@ -58,10 +60,13 @@ services:
     env_file:
       - path: .env
         required: false   # model choices and API keys, if any
-    environment: *app-env
+    environment:
+      <<: *demo-logins
+      DATABASE_URL: postgresql://shopeasy:shopeasy@db:5432/shopeasy
+      OLLAMA_URL: http://ollama:11434
     command: ["sh", "-c", "python -m app.cli setup && uvicorn app.api:app --host 0.0.0.0 --port 8000"]
-    ports:
-      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./evals/results:/app/evals/results:ro   # for the admin Evals page
     depends_on:
       db:
         condition: service_healthy
@@ -73,16 +78,14 @@ services:
       timeout: 5s
       retries: 60   # the first start embeds the policies before the API comes up
 
-  ui:
-    build: .
-    env_file:
-      - path: .env
-        required: false
-    environment: *app-env
-    command: ["streamlit", "run", "ui/streamlit_app.py", "--server.address", "0.0.0.0",
-              "--server.port", "8501", "--server.headless", "true"]
+  web:
+    build: ./frontend
+    environment:
+      <<: *demo-logins
+      API_URL: http://api:8000
+      SHOW_DEMO_ACCOUNTS: ${SHOW_DEMO_ACCOUNTS:-true}
     ports:
-      - "127.0.0.1:8501:8501"
+      - "127.0.0.1:3000:3000"
     depends_on:
       api:
         condition: service_healthy

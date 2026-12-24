@@ -3,7 +3,7 @@
     python -m app.cli ingest [--rebuild]
     python -m app.cli ask "Can I return headphones after 20 days?"
     python -m app.cli setup                      # first start: tables, ingest, seed if empty
-    python -m app.cli seed                       # reset the fake store data
+    python -m app.cli seed                       # reset the fake store data and demo logins
     python -m app.cli tool get_order '{"order_id": "ORD-10001"}' --customer CUST-001
     python -m app.cli chat --customer CUST-001  # talk to the agent
     python -m app.cli refunds                    # list pending refund requests
@@ -17,6 +17,7 @@ from contextlib import contextmanager
 
 import httpx
 
+from app.auth import seed_users
 from app.config import get_settings
 from app.db import SchemaMismatch, connect, init_schema, init_store_schema
 from app.rag.ingest import ingest
@@ -66,20 +67,25 @@ def cmd_setup() -> None:
     """Everything a fresh database needs. Safe to run on every start: ingest is
     idempotent and the store is only seeded when it has no customers yet."""
     cmd_ingest(rebuild=False)
-    with connect(get_settings().database_url) as conn:
+    s = get_settings()
+    with connect(s.database_url) as conn:
         init_store_schema(conn)
         if conn.execute("SELECT count(*) FROM customers").fetchone()[0] == 0:
             counts = seed(conn)
             print(f"Store seeded: {counts['customers']} customers, {counts['orders']} orders")
         else:
             print("Store already has data; not reseeding")
+        if conn.execute("SELECT count(*) FROM users").fetchone()[0] == 0:
+            print(f"Demo logins created: {seed_users(conn, s)}")
 
 
 def cmd_seed() -> None:
-    with connect(get_settings().database_url) as conn:
+    s = get_settings()
+    with connect(s.database_url) as conn:
         init_store_schema(conn)
         counts = seed(conn)
-    print(f"Store data reset: {counts['customers']} customers, {counts['orders']} orders")
+        logins = seed_users(conn, s)
+    print(f"Store data reset: {counts['customers']} customers, {counts['orders']} orders, {logins} demo logins")
 
 
 def cmd_tool(name: str, raw_input: str, customer_id: str) -> None:

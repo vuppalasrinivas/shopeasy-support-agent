@@ -18,7 +18,7 @@ class StubLLM:
             raise self.error
         return LLMResult("ok", usage=Usage(1000, 200))
 
-    def chat(self, system, messages, tools):
+    def chat(self, system, messages, tools, on_text=None):
         return ChatTurn("hi", usage=Usage(3000, 100))
 
 

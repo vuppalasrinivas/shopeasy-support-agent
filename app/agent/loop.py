@@ -10,6 +10,13 @@ For each customer message:
 The classifier always uses the small model. The router then picks the small or large
 model for the rest of the message. Latency, tokens, cost and errors are logged per message.
 
+Pass `on_event` to follow progress (the API streams these to the browser):
+  {"type": "status", "text"}   what the agent is doing, e.g. "Looking up your order"
+  {"type": "step"}             a new LLM call starts; text streamed so far was a draft
+  {"type": "delta", "text"}    a piece of the reply as the model writes it
+The streamed text is a draft: the final reply (after citation and grounding checks) is
+the one returned, and it can differ, e.g. become "I don't know".
+
 Safety does not rely on the prompt: the customer id comes from the session, tool inputs
 are validated, refunds can only be requested (never approved), and the loop is bounded.
 """
@@ -18,7 +25,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
 import psycopg
@@ -62,6 +69,18 @@ customer. You can only access the current customer's orders.
 """
 
 
+TOOL_STATUS = {
+    "get_order": "Looking up your order",
+    "create_ticket": "Opening a support ticket",
+    "request_refund": "Submitting your refund request",
+}
+EventSink = Callable[[dict], None]
+
+
+def _ignore(event: dict) -> None:
+    pass
+
+
 def build_turn_message(message: str, chunks: list[RetrievedChunk]) -> str:
     sources = "\n\n".join(
         f'<source id="{i}" title="{c.title}">\n{c.content}\n</source>' for i, c in enumerate(chunks, 1))
@@ -84,6 +103,8 @@ class AgentReply:
     route: dict = field(default_factory=dict)  # {"tier", "model", "reason"}
     llm_calls: list[dict] = field(default_factory=list)  # from app/metrics.py
     latency_ms: int = 0
+    user_message_id: int | None = None  # the stored customer message
+    message_id: int | None = None  # the stored reply the customer saw (for feedback)
 
 
 class Agent:
@@ -99,11 +120,12 @@ class Agent:
         self.clock = lambda: datetime.now(timezone.utc)  # replaceable in tests
         self.tools = tool_definitions()
 
-    def respond(self, ctx: SessionContext, message: str, conversation_id: str | None = None) -> AgentReply:
+    def respond(self, ctx: SessionContext, message: str, conversation_id: str | None = None,
+                on_event: EventSink | None = None) -> AgentReply:
         start = time.perf_counter()
         with metrics.collect() as calls:
             try:
-                reply = self._respond(ctx, message, conversation_id)
+                reply = self._respond(ctx, message, conversation_id, on_event or _ignore)
             except (memory.UnknownCustomer, memory.ConversationNotFound):
                 raise  # the caller's mistake, not a failure of the service
             except Exception as e:
@@ -124,19 +146,24 @@ class Agent:
                     route=reply.route.get("tier") if reply else None,
                     model=reply.route.get("model") if reply else None,
                     outcome=reply.outcome if reply else "error", latency_ms=latency_ms,
-                    calls=calls, error=error)
+                    calls=calls, error=error, message_id=reply.user_message_id if reply else None,
+                    route_reason=reply.route.get("reason") if reply else None)
         except Exception:  # losing a metrics row must not lose the customer's reply
             log.exception("could not save request metrics")
         return latency_ms
 
-    def _respond(self, ctx: SessionContext, message: str, conversation_id: str | None) -> AgentReply:
+    def _respond(self, ctx: SessionContext, message: str, conversation_id: str | None,
+                 emit: EventSink) -> AgentReply:
         with self.connect() as conn:
             conversation_id = memory.get_or_create(conn, ctx.customer_id, conversation_id)
             history = memory.load(conn, conversation_id, self.settings.agent_memory_turns)
 
+            emit({"type": "status", "text": "Reading your message"})
             classification, valid = classify(self.small_llm, message)
             label = {**classification.model_dump(), "valid": valid}
+            ctx = replace(ctx, conversation_id=conversation_id, urgency=classification.urgency)
 
+            emit({"type": "status", "text": "Searching ShopEasy policies"})
             retrieved = self.retrieve(conn, self.embedder.embed_query(message), self.settings.top_k)
             chunks = [c for c in retrieved if c.similarity >= self.settings.min_similarity]
             new = [{"role": "user", "content": build_turn_message(message, chunks)}]
@@ -145,7 +172,7 @@ class Agent:
             route = choose_route(message, history, label, top, self.settings)
             llm = self.small_llm if route.tier == "small" else self.llm
 
-            reply = self._loop(conn, ctx, history, new, chunks, llm)
+            reply = self._loop(conn, ctx, history, new, chunks, llm, emit)
             reply.conversation_id = conversation_id
             reply.classification = label
             reply.retrieved = retrieved  # all top-k, so evals can score retrieval on its own
@@ -155,14 +182,18 @@ class Agent:
             if new[-1]["role"] != "assistant":
                 new.append({"role": "assistant", "content": reply.text, "tool_calls": [],
                             "provider": None, "raw": None})
-            memory.save(conn, conversation_id, new, displays={0: message, len(new) - 1: reply.text},
-                        classification=label)
+            ids = memory.save(conn, conversation_id, new, displays={0: message, len(new) - 1: reply.text},
+                              classification=label)
+            reply.user_message_id, reply.message_id = ids[0], ids[-1]
         return reply
 
-    def _loop(self, conn, ctx, history, new, chunks, llm: LLM) -> AgentReply:
+    def _loop(self, conn, ctx, history, new, chunks, llm: LLM, emit: EventSink) -> AgentReply:
         trace: list[dict] = []
+        # Stream the model's text only when someone is listening.
+        on_text = None if emit is _ignore else (lambda text: emit({"type": "delta", "text": text}))
         for step in range(1, self.settings.agent_max_steps + 1):
-            turn = llm.chat(AGENT_SYSTEM, history + new, self.tools)
+            emit({"type": "step"})
+            turn = llm.chat(AGENT_SYSTEM, history + new, self.tools, on_text=on_text)
             if turn.refused:
                 return AgentReply(REFUSAL_MESSAGE, "refused", "", {}, retrieved=chunks,
                                   tool_calls=trace, steps=step)
@@ -173,6 +204,7 @@ class Agent:
 
             results = []
             for call in turn.tool_calls:
+                emit({"type": "status", "text": TOOL_STATUS.get(call.name, "Working on it")})
                 result = run_tool(conn, ctx, call.name, call.input, now=self.clock())
                 trace.append({"name": call.name, "input": call.input, "ok": result.ok,
                               "content": result.content})

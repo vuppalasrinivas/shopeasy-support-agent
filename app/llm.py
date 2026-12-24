@@ -2,7 +2,8 @@
 
 - complete(system, user, schema=None) -> LLMResult: one question, one answer. Pass a JSON
   Schema to constrain the reply to JSON; callers still validate it with Pydantic.
-- chat(system, messages, tools) -> ChatTurn: one step of the agent loop, with tool calling.
+- chat(system, messages, tools, on_text=None) -> ChatTurn: one step of the agent loop, with
+  tool calling. If on_text is given, the reply is streamed and on_text gets each text piece.
 
 Messages use a small provider-neutral format (plain dicts, so memory can store them as JSON):
   {"role": "user", "content": str}
@@ -16,6 +17,7 @@ Both report token usage; app/metrics.py wraps them to log latency, tokens, cost 
 import json
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -64,7 +66,8 @@ class LLM(Protocol):
     provider: str
 
     def complete(self, system: str, user: str, schema: dict | None = None) -> LLMResult: ...
-    def chat(self, system: str, messages: list[dict], tools: list[dict]) -> ChatTurn: ...
+    def chat(self, system: str, messages: list[dict], tools: list[dict],
+             on_text: Callable[[str], None] | None = None) -> ChatTurn: ...
 
 
 def assistant_message(turn: ChatTurn, provider: str) -> dict:
@@ -81,7 +84,8 @@ class AnthropicLLM:
         # api_key=None makes the SDK fall back to its own credential lookup.
         self.client = client or anthropic.Anthropic(api_key=settings.anthropic_api_key)
 
-    def _create(self, system: str, messages: list, output_config: dict, tools: list | None = None):
+    def _create(self, system: str, messages: list, output_config: dict, tools: list | None = None,
+                on_text: Callable[[str], None] | None = None):
         kwargs = dict(model=self.model, max_tokens=self.settings.anthropic_max_tokens,
                       system=system, messages=messages, output_config=output_config)
         if tools:
@@ -89,7 +93,12 @@ class AnthropicLLM:
         if self.settings.use_refusal_fallback:
             # If a safety classifier declines, the API retries on a default fallback model.
             kwargs.update(betas=[FALLBACK_BETA], fallbacks="default")
-        return self.client.beta.messages.create(**kwargs)
+        if on_text is None:
+            return self.client.beta.messages.create(**kwargs)
+        with self.client.beta.messages.stream(**kwargs) as stream:
+            for text in stream.text_stream:
+                on_text(text)
+            return stream.get_final_message()
 
     @staticmethod
     def _usage(response) -> Usage:
@@ -107,9 +116,10 @@ class AnthropicLLM:
         return LLMResult("".join(b.text for b in response.content if b.type == "text").strip(),
                          usage=self._usage(response))
 
-    def chat(self, system: str, messages: list[dict], tools: list[dict]) -> ChatTurn:
+    def chat(self, system: str, messages: list[dict], tools: list[dict],
+             on_text: Callable[[str], None] | None = None) -> ChatTurn:
         response = self._create(system, [self._to_wire(m) for m in messages],
-                                {"effort": self.settings.anthropic_effort}, tools)
+                                {"effort": self.settings.anthropic_effort}, tools, on_text)
         if response.stop_reason == "refusal":
             return ChatTurn("", refused=True, usage=self._usage(response))
         return ChatTurn(
@@ -146,15 +156,32 @@ class OllamaLLM:
         self.model = settings.ollama_model
         self.http = http or httpx.Client(base_url=settings.ollama_url, timeout=settings.ollama_timeout_s)
 
-    def _post(self, body: dict) -> tuple[dict, Usage]:
-        body = {"model": self.model, "stream": False,
+    def _post(self, body: dict, on_text: Callable[[str], None] | None = None) -> tuple[dict, Usage]:
+        body = {"model": self.model, "stream": on_text is not None,
                 "options": {"temperature": 0, "num_ctx": self.settings.ollama_num_ctx}, **body}
         if self.settings.ollama_think is not None:
             body["think"] = self.settings.ollama_think
-        response = self.http.post("/api/chat", json=body)
-        response.raise_for_status()
-        data = response.json()
-        return data["message"], Usage(data.get("prompt_eval_count", 0), data.get("eval_count", 0))
+        if on_text is None:
+            response = self.http.post("/api/chat", json=body)
+            response.raise_for_status()
+            data = response.json()
+            return data["message"], Usage(data.get("prompt_eval_count", 0), data.get("eval_count", 0))
+
+        # Streaming: one JSON object per line; the last one has done=true and the token counts.
+        message: dict = {"content": "", "tool_calls": []}
+        data: dict = {}
+        with self.http.stream("POST", "/api/chat", json=body) as response:
+            response.raise_for_status()
+            for line in response.iter_lines():
+                if not line:
+                    continue
+                data = json.loads(line)
+                part = data.get("message") or {}
+                if part.get("content"):
+                    message["content"] += part["content"]
+                    on_text(part["content"])
+                message["tool_calls"] += part.get("tool_calls") or []
+        return message, Usage(data.get("prompt_eval_count", 0), data.get("eval_count", 0))
 
     @staticmethod
     def _clean(text: str | None) -> str:
@@ -169,7 +196,8 @@ class OllamaLLM:
         message, usage = self._post(body)
         return LLMResult(self._clean(message["content"]), usage=usage)
 
-    def chat(self, system: str, messages: list[dict], tools: list[dict]) -> ChatTurn:
+    def chat(self, system: str, messages: list[dict], tools: list[dict],
+             on_text: Callable[[str], None] | None = None) -> ChatTurn:
         wire = [{"role": "system", "content": system}]
         for m in messages:
             wire.extend(self._to_wire(m))
@@ -178,7 +206,7 @@ class OllamaLLM:
             "tools": [{"type": "function", "function": {
                 "name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}
                 for t in tools],
-        })
+        }, on_text)
         calls = []
         for tc in message.get("tool_calls") or []:
             fn = tc.get("function", {})

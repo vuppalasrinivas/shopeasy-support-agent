@@ -85,10 +85,14 @@ class Settings(BaseSettings):
         "claude-sonnet-5-5": (2.00, 10.00),
         "claude-haiku-5-5": (0.10, 0.50),  # up to 100K-token prompts; more costs 5x
     }
-    # Admin endpoints (refund approvals, metrics) need this in the X-Admin-Token header.
-    # Unset = admin API off.
-    admin_token: str | None = None
-    api_url: str = "http://localhost:8000"  # where the Streamlit UI finds the API
+
+    # --- Logins (Phase 6) ---
+    # Demo accounts, created by `app.cli setup` / `seed` (app/auth.py). Local demo defaults:
+    # set your own in .env before showing this to anyone.
+    demo_admin_password: str = "demo-admin"
+    demo_customer_password: str = "demo-customer"
+    session_ttl_hours: int = 8
+    evals_results_dir: Path = PROJECT_ROOT / "evals" / "results"  # read by the admin Evals page
 
 
 @lru_cache

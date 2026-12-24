@@ -41,9 +41,13 @@ class ScriptedLLM:
         self.labels = list(labels)
         self.chat_calls = []
 
-    def chat(self, system, messages, tools):
+    def chat(self, system, messages, tools, on_text=None):
         self.chat_calls.append({"system": system, "messages": json.loads(json.dumps(messages)), "tools": tools})
-        return self.turns.pop(0) if len(self.turns) > 1 else self.turns[0]
+        turn = self.turns.pop(0) if len(self.turns) > 1 else self.turns[0]
+        if on_text and turn.text:
+            for word in turn.text.split(" "):
+                on_text(word + " ")
+        return turn
 
     def complete(self, system, user, schema=None):
         return LLMResult(self.labels.pop(0) if len(self.labels) > 1 else self.labels[0])
@@ -331,3 +335,37 @@ def test_request_logging_can_be_turned_off(store, settings):
     agent.log_requests = False
     agent.respond(ALICE, "How long do I have to return shoes?")
     assert store.execute("SELECT count(*) FROM request_log").fetchone()[0] == 0
+
+
+# ---- Phase 6: streaming events and links for the admin pages ----
+
+def test_streamed_events_follow_the_loop(make_agent, store):
+    agent, _ = make_agent(ChatTurn("", [call("get_order", order_id="ORD-10004")]),
+                          ChatTurn("It is processing [1]."))
+    events = []
+
+    reply = agent.respond(ALICE, "Where is ORD-10004?", on_event=events.append)
+
+    assert [e["type"] for e in events][:5] == ["status", "status", "step", "status", "step"]
+    assert events[3]["text"] == "Looking up your order"
+    assert "".join(e["text"] for e in events if e["type"] == "delta").strip() == "It is processing [1]."
+    # The ids point at the stored customer message and at the reply the customer saw.
+    rows = dict(store.execute("SELECT id, display FROM messages WHERE display IS NOT NULL").fetchall())
+    assert rows[reply.user_message_id] == "Where is ORD-10004?" and rows[reply.message_id] == reply.text
+
+
+def test_no_streaming_without_a_listener(make_agent):
+    agent, llm = make_agent(ChatTurn("Electronics have 15 days [1]."))
+    seen = []
+    llm_chat = llm.chat
+    llm.chat = lambda *a, on_text=None: seen.append(on_text) or llm_chat(*a, on_text=on_text)
+    agent.respond(ALICE, "Can I return headphones?")
+    assert seen == [None]
+
+
+def test_tickets_and_refunds_link_to_the_conversation(make_agent, store):
+    agent, _ = make_agent(
+        ChatTurn("", [call("request_refund", order_id="ORD-10001", reason="Headphones stopped working.")]),
+        ChatTurn("Submitted for review."))
+    reply = agent.respond(ALICE, "Refund ORD-10001 please")
+    assert store.execute("SELECT conversation_id FROM refund_requests").fetchone()[0] == reply.conversation_id
